@@ -32,8 +32,8 @@ pub fn test(root: &Path) -> Result<()> {
     )
 }
 
-/// Rustdoc over private items too: in a binary crate nearly everything is
-/// private, so only this pass checks the links in its docs.
+/// Rustdoc over private items too: most of `jot` is crate-private, so only
+/// this pass checks the links in its docs.
 pub fn doc(root: &Path) -> Result<()> {
     run(Command::new("cargo")
         .current_dir(root)

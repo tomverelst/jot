@@ -1,37 +1,48 @@
-//! Claude Code hook handling: `UserPromptExpansion`, `Stop` and `SessionStart`.
+//! The hook core, sans-io: what `jot` does on `UserPromptExpansion`, `Stop`
+//! and `SessionStart`, without touching files, the environment or the clock.
 //!
 //! The loop:
 //!
-//! 1. `/jot [level] [note]` expands: [`Store::begin_turn`] records the turn
-//!    under its `prompt_id`, and `additionalContext` gives the model the level,
-//!    its word limit and the note to keep.
+//! 1. `/jot [level] [note]` expands: the plan begins a turn under its
+//!    `prompt_id`, and `additionalContext` gives the model the level, its word
+//!    limit and the note to keep.
 //! 2. That turn stops: the `Stop` payload carries the same `prompt_id`, so its
 //!    `last_assistant_message` is saved as the brief and set waiting for this
-//!    Claude process. Every other turn's `Stop` finds no pending turn and does
-//!    nothing.
+//!    Claude process. Every other turn's `Stop` finds no pending turn, or
+//!    another one, and saves nothing.
 //! 3. `/clear` fires `SessionStart` with `source: clear` in the same process:
 //!    the waiting brief goes in as `additionalContext`.
 //!
 //! `/jot drop` and `/jot load <id>` are answered here: the expansion is
 //! blocked and `reason` tells the user the outcome, so no model turn runs.
 //!
-//! The Claude process is identified by `CLAUDE_PID`, which Claude Code sets
-//! for its hooks, falling back to the parent process (the hook's shell execs
-//! `jot hook`, so that is Claude Code too).
+//! An [`Event`] becomes an [`Intent`]. The intent names the [`Lookup`] it
+//! needs; the edge reads that into a [`State`], and [`Intent::plan`] turns it
+//! into a [`Plan`]: the [`Effect`]s for the edge to apply and the [`Output`]
+//! to print.
 
-use std::io::Read;
+use std::fmt;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 
+use crate::brief::{Brief, Turn, Waiting, is_expired};
+use crate::format::age;
 use crate::level::Level;
-use crate::store::{Brief, Draft, Store, Turn, worktree_key};
 
 /// `command_name` of the `/jot` skill. Typed as `/jot` or `/jot:jot`, the
 /// plugin skill arrives as `jot:jot` (checked against Claude Code 2.1.339).
 const COMMAND_NAMES: &[&str] = &["jot:jot", "jot"];
+
+/// The `SessionStart` source of a `/clear`.
+const SOURCE_CLEAR: &str = "clear";
+
+/// `hookEventName` of the output to a `UserPromptExpansion`.
+const EXPANSION_EVENT: &str = "UserPromptExpansion";
+
+/// `hookEventName` of the output to a `SessionStart`.
+const SESSION_START_EVENT: &str = "SessionStart";
 
 /// Shown when the expansion carries no `prompt_id` to match its `Stop` by.
 const NO_PROMPT_ID: &str = "jot: this Claude Code sends no prompt_id with /jot, so the brief \
@@ -52,43 +63,54 @@ pub enum Event {
     Other,
 }
 
+impl Event {
+    /// Parse a hook payload.
+    ///
+    /// # Errors
+    ///
+    /// When the payload is not JSON or lacks a field its event needs.
+    pub fn parse(payload: &str) -> Result<Self> {
+        serde_json::from_str(payload).context("parsing the hook payload")
+    }
+}
+
 /// `UserPromptExpansion` payload.
 #[derive(Debug, Deserialize)]
 pub struct Expansion {
     /// The session the command ran in.
-    pub session_id: String,
+    session_id: String,
     /// The folder the session runs in.
-    pub cwd: PathBuf,
+    cwd: PathBuf,
     /// The prompt this expansion belongs to; `Stop` carries the same id.
-    pub prompt_id: Option<String>,
+    prompt_id: Option<String>,
     /// The command, e.g. `jot:jot`.
-    pub command_name: String,
+    command_name: String,
     /// Everything after the command name.
     #[serde(default)]
-    pub command_args: String,
+    command_args: String,
 }
 
 /// `Stop` payload.
 #[derive(Debug, Deserialize)]
 pub struct Stop {
     /// The session that stopped.
-    pub session_id: String,
+    session_id: String,
     /// The prompt the turn answered.
-    pub prompt_id: Option<String>,
+    prompt_id: Option<String>,
     /// The text of the turn's final assistant message.
-    pub last_assistant_message: Option<String>,
+    last_assistant_message: Option<String>,
 }
 
 /// `SessionStart` payload.
 #[derive(Debug, Deserialize)]
 pub struct SessionStart {
     /// `startup`, `resume`, `clear`, `compact` or `fork`.
-    pub source: String,
+    source: String,
 }
 
 /// What the user asked for with `/jot <args>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Request {
+enum Request {
     /// Write a brief at `level`, keeping `note` verbatim.
     Write {
         /// How much the brief holds.
@@ -109,7 +131,7 @@ impl Request {
     /// the rest is the note; `drop` alone and `load <id>` are commands;
     /// anything else is a `mid` brief with the whole text as the note, so
     /// `/jot drop the debug noise` keeps a note rather than dropping a brief.
-    pub fn parse(args: &str) -> Self {
+    fn parse(args: &str) -> Self {
         let args = args.trim();
         let (first, rest) = args
             .split_once(char::is_whitespace)
@@ -136,198 +158,434 @@ impl Request {
     }
 }
 
-/// What a hook run needs besides its payload.
-#[derive(Debug)]
-pub struct Env {
-    /// Where briefs live.
-    pub store: Store,
-    /// The Claude Code process the hook runs for.
-    pub pid: u32,
-    /// The current time, in seconds since the Unix epoch.
-    pub now: u64,
+/// What an event asks `jot` to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Intent {
+    /// Not for `jot`: another command, another `SessionStart`, another event.
+    Ignore,
+    /// `/jot [level] [note]`: instruct the model and begin a turn.
+    Write {
+        /// How much the brief holds.
+        level: Level,
+        /// What the user named to keep.
+        note: Option<String>,
+        /// Ties the turn to its `Stop`; without it nothing is saved.
+        prompt_id: Option<String>,
+        /// The session the turn runs in.
+        session_id: String,
+        /// The folder the session runs in, as the store keys it; the edge
+        /// resolves it.
+        worktree: PathBuf,
+    },
+    /// `/jot drop`.
+    Drop,
+    /// `/jot load <id>`.
+    Load(String),
+    /// `/jot load` with no id.
+    LoadWithoutId,
+    /// A turn stopped: save it if it is the `/jot` turn.
+    Finish {
+        /// The prompt the turn answered.
+        prompt_id: Option<String>,
+        /// The session that stopped.
+        session_id: String,
+        /// The turn's final assistant message.
+        message: Option<String>,
+    },
+    /// `/clear`: load the waiting brief.
+    Resume,
 }
 
-impl Env {
-    /// The real environment: the default store, the Claude pid, the clock.
-    pub fn from_process() -> Result<Self> {
-        Ok(Self {
-            store: Store::new(Store::default_root()?),
-            pid: claude_pid(),
-            now: unix_now(),
-        })
+/// What the edge reads from the store before the core plans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Lookup {
+    /// Nothing.
+    Nothing,
+    /// This process's pending turn and, if there is one, a free brief id.
+    PendingTurn,
+    /// This process's waiting pointer.
+    Waiting,
+    /// This process's waiting pointer and the brief it names.
+    WaitingBrief,
+    /// The brief with this id.
+    Brief(String),
+}
+
+/// What the store holds for this Claude process, as far as the [`Lookup`]
+/// asked. Records come as stored, expired or not; the core decides.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct State {
+    /// The `/jot` turn in flight.
+    pub pending: Option<Pending>,
+    /// The pointer to the brief the next `/clear` loads.
+    pub waiting: Option<Waiting>,
+    /// The brief looked up: by id, or the one `waiting` names.
+    pub brief: Option<Brief>,
+}
+
+/// A `/jot` turn in flight, with the id its brief gets if it is saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Pending {
+    /// The turn.
+    pub turn: Turn,
+    /// An id no brief in the store has.
+    pub brief_id: String,
+}
+
+/// A change to this Claude process's records in the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Effect {
+    /// Record the `/jot` turn in flight.
+    BeginTurn(Turn),
+    /// Forget the turn in flight.
+    FinishTurn,
+    /// Write a brief.
+    SaveBrief(Brief),
+    /// Point the next `/clear` at a brief.
+    SetWaiting(Waiting),
+    /// Remove the waiting pointer.
+    ClearWaiting,
+    /// Delete the brief with this id.
+    RemoveBrief(String),
+}
+
+/// What to do for one event: apply `effects` in order, then print `output`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Plan {
+    /// Changes to the store.
+    pub effects: Vec<Effect>,
+    /// The hook's JSON output, if any.
+    pub output: Option<Output>,
+}
+
+/// A hook's JSON output, as Claude Code reads it on stdout.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Output {
+    /// `block` stops the prompt from reaching the model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<Decision>,
+    /// Why the prompt was blocked; shown to the user.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// A message shown to the user.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_message: Option<String>,
+    /// Context for the model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook_specific_output: Option<HookSpecificOutput>,
+}
+
+/// A hook's verdict on the prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Decision {
+    /// The prompt does not reach the model.
+    Block,
+}
+
+/// The part of [`Output`] specific to one event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookSpecificOutput {
+    /// The event this answers, e.g. `SessionStart`.
+    pub hook_event_name: String,
+    /// Text added to the model's context.
+    pub additional_context: String,
+}
+
+impl Output {
+    /// Block the prompt, telling the user why.
+    fn block(reason: impl Into<String>) -> Self {
+        Self {
+            decision: Some(Decision::Block),
+            reason: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Show the user a message.
+    pub(crate) fn message(text: impl Into<String>) -> Self {
+        Self {
+            system_message: Some(text.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Add context for the model on `event`.
+    fn context(event: &str, context: String) -> Self {
+        Self {
+            hook_specific_output: Some(HookSpecificOutput {
+                hook_event_name: event.to_owned(),
+                additional_context: context,
+            }),
+            ..Self::default()
+        }
     }
 }
 
-/// Run one hook: read the payload from `input`, act on it, and return the JSON
-/// to print, if any.
-///
-/// A hook must never break the user's session, so this never fails: an error
-/// becomes a `systemMessage` the user sees, and the caller exits 0. Exit 2
-/// would block the prompt and any other code is only visible in debug output.
-pub fn run(input: impl Read, env: impl FnOnce() -> Result<Env>) -> Option<Value> {
-    let outcome = read_event(input).and_then(|event| match event {
-        Event::Other => Ok(None),
-        event => handle(event, &env()?),
-    });
-    outcome.unwrap_or_else(|err| Some(json!({ "systemMessage": format!("jot: {err:#}") })))
-}
-
-/// Parse a hook payload.
-pub fn read_event(mut input: impl Read) -> Result<Event> {
-    let mut text = String::new();
-    input
-        .read_to_string(&mut text)
-        .context("reading the hook payload")?;
-    serde_json::from_str(&text).context("parsing the hook payload")
-}
-
-/// Act on one event and return the JSON to print, if any.
-pub fn handle(event: Event, env: &Env) -> Result<Option<Value>> {
-    match event {
-        Event::UserPromptExpansion(expansion) => on_expansion(expansion, env),
-        Event::Stop(stop) => on_stop(stop, env),
-        Event::SessionStart(start) => on_session_start(&start, env),
-        Event::Other => Ok(None),
+/// Compact JSON on one line, as Claude Code reads it.
+impl fmt::Display for Output {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let json = serde_json::to_string(self).map_err(|_| fmt::Error)?;
+        f.write_str(&json)
     }
 }
 
-fn on_expansion(expansion: Expansion, env: &Env) -> Result<Option<Value>> {
-    if !COMMAND_NAMES.contains(&expansion.command_name.as_str()) {
-        return Ok(None);
+impl Intent {
+    /// What the event asks for.
+    pub(crate) fn from_event(event: Event) -> Self {
+        match event {
+            Event::UserPromptExpansion(expansion) => Self::from_expansion(expansion),
+            Event::Stop(stop) => Self::Finish {
+                prompt_id: stop.prompt_id,
+                session_id: stop.session_id,
+                message: stop.last_assistant_message,
+            },
+            Event::SessionStart(start) if start.source == SOURCE_CLEAR => Self::Resume,
+            Event::SessionStart(_) | Event::Other => Self::Ignore,
+        }
     }
-    env.store.prune(env.now)?;
-    match Request::parse(&expansion.command_args) {
-        Request::Write { level, note } => {
-            let mut output = json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "UserPromptExpansion",
-                    "additionalContext": brief_instructions(level, note.as_deref()),
-                }
-            });
-            // The prompt id is what ties this turn to its `Stop`; without it
-            // no message can be safely claimed as the brief.
-            match expansion.prompt_id {
-                Some(prompt_id) => {
-                    let turn = Turn {
-                        prompt_id,
-                        session_id: expansion.session_id,
-                        worktree: worktree_key(&expansion.cwd),
-                        level,
-                        created: env.now,
+
+    fn from_expansion(expansion: Expansion) -> Self {
+        if !COMMAND_NAMES.contains(&expansion.command_name.as_str()) {
+            return Self::Ignore;
+        }
+        match Request::parse(&expansion.command_args) {
+            Request::Write { level, note } => Self::Write {
+                level,
+                note,
+                prompt_id: expansion.prompt_id,
+                session_id: expansion.session_id,
+                worktree: expansion.cwd,
+            },
+            Request::Drop => Self::Drop,
+            Request::Load(id) => Self::Load(id),
+            Request::LoadWithoutId => Self::LoadWithoutId,
+        }
+    }
+
+    /// Whether the store sweeps out expired records first: on every `/jot`
+    /// command and every `/clear`, never on the `Stop` of every turn.
+    pub(crate) fn prunes(&self) -> bool {
+        !matches!(self, Self::Ignore | Self::Finish { .. })
+    }
+
+    /// What the plan needs from the store.
+    pub(crate) fn lookup(&self) -> Lookup {
+        match self {
+            Self::Ignore | Self::Write { .. } | Self::LoadWithoutId => Lookup::Nothing,
+            Self::Drop => Lookup::Waiting,
+            Self::Load(id) => Lookup::Brief(id.clone()),
+            Self::Finish { .. } => Lookup::PendingTurn,
+            Self::Resume => Lookup::WaitingBrief,
+        }
+    }
+
+    /// The plan for this intent, given the [`State`] its [`Lookup`] found,
+    /// in Claude process `pid` at `now`.
+    pub(crate) fn plan(&self, state: State, pid: u32, now: u64) -> Plan {
+        match self {
+            Self::Ignore => Plan::default(),
+            Self::Write {
+                level,
+                note,
+                prompt_id,
+                session_id,
+                worktree,
+            } => {
+                let mut output =
+                    Output::context(EXPANSION_EVENT, brief_instructions(*level, note.as_deref()));
+                // The prompt id is what ties this turn to its `Stop`; without
+                // it no message can be safely claimed as the brief.
+                let Some(prompt_id) = prompt_id else {
+                    output.system_message = Some(NO_PROMPT_ID.to_owned());
+                    return Plan {
+                        effects: Vec::new(),
+                        output: Some(output),
                     };
-                    env.store.begin_turn(env.pid, &turn)?;
-                }
-                None => {
-                    if let Some(fields) = output.as_object_mut() {
-                        fields.insert("systemMessage".to_owned(), json!(NO_PROMPT_ID));
-                    }
+                };
+                Plan {
+                    effects: vec![Effect::BeginTurn(Turn {
+                        prompt_id: prompt_id.clone(),
+                        session_id: session_id.clone(),
+                        worktree: worktree.clone(),
+                        level: *level,
+                        created: now,
+                    })],
+                    output: Some(output),
                 }
             }
-            Ok(Some(output))
-        }
-        Request::Drop => {
-            let reason = match env.store.drop_waiting(env.pid, env.now) {
-                Ok(Some(id)) => {
-                    format!("jot: dropped brief {id}; the next /clear is a normal clear.")
-                }
-                Ok(None) => {
-                    "jot: no brief is waiting; the next /clear is a normal clear.".to_owned()
-                }
-                Err(err) => format!("jot: could not drop the brief: {err:#}"),
-            };
-            Ok(Some(block(&reason)))
-        }
-        Request::Load(id) => {
-            let reason = match load(&id, env) {
-                Ok(Some(brief)) => format!(
-                    "jot: brief {} ({}, written {} ago) is waiting; /clear to continue from it.",
-                    brief.id,
-                    brief.level,
-                    age(brief.created, env.now)
-                ),
-                Ok(None) => format!(
+            Self::Drop => match state.waiting.filter(|w| !is_expired(w.created, now)) {
+                Some(waiting) => Plan {
+                    output: Some(Output::block(format!(
+                        "jot: dropped brief {}; the next /clear is a normal clear.",
+                        waiting.id
+                    ))),
+                    effects: vec![Effect::ClearWaiting, Effect::RemoveBrief(waiting.id)],
+                },
+                None => blocked("jot: no brief is waiting; the next /clear is a normal clear."),
+            },
+            Self::Load(id) => match state.brief.filter(|b| !is_expired(b.created, now)) {
+                Some(brief) => Plan {
+                    output: Some(Output::block(format!(
+                        "jot: brief {} ({}, written {} ago) is waiting; /clear to continue from it.",
+                        brief.id,
+                        brief.level,
+                        age(brief.created, now)
+                    ))),
+                    effects: vec![Effect::SetWaiting(Waiting {
+                        id: brief.id,
+                        created: now,
+                    })],
+                },
+                None => blocked(&format!(
                     "jot: no brief `{id}`; it may have expired. `jot ls` lists this folder's briefs."
-                ),
-                Err(err) => format!("jot: could not load brief `{id}`: {err:#}"),
-            };
-            Ok(Some(block(&reason)))
+                )),
+            },
+            Self::LoadWithoutId => {
+                blocked("jot: say which brief, as in `/jot load <id>`; `jot ls` lists them.")
+            }
+            Self::Finish {
+                prompt_id,
+                session_id,
+                message,
+            } => finish(
+                state,
+                prompt_id.as_deref(),
+                session_id,
+                message.as_deref(),
+                pid,
+                now,
+            ),
+            Self::Resume => resume(state, now),
         }
-        Request::LoadWithoutId => Ok(Some(block(
-            "jot: say which brief, as in `/jot load <id>`; `jot ls` lists them.",
-        ))),
+    }
+
+    /// What the hook says when reading the store or applying the plan failed.
+    /// `/jot drop` and `/jot load` still block with a reason, so the command
+    /// never reaches the model; anything else stays an error.
+    ///
+    /// # Errors
+    ///
+    /// `err` itself, unless the intent answers it with a reason.
+    pub(crate) fn failure(&self, err: anyhow::Error) -> Result<Option<Output>> {
+        match self {
+            Self::Drop => Ok(Some(Output::block(format!(
+                "jot: could not drop the brief: {err:#}"
+            )))),
+            Self::Load(id) => Ok(Some(Output::block(format!(
+                "jot: could not load brief `{id}`: {err:#}"
+            )))),
+            _ => Err(err),
+        }
     }
 }
 
-fn load(id: &str, env: &Env) -> Result<Option<Brief>> {
-    let Some(brief) = env.store.get(id, env.now)? else {
-        return Ok(None);
-    };
-    env.store.set_waiting(env.pid, &brief, env.now)?;
-    Ok(Some(brief))
+/// No effects; the prompt is blocked with `reason`.
+fn blocked(reason: &str) -> Plan {
+    Plan {
+        effects: Vec::new(),
+        output: Some(Output::block(reason)),
+    }
 }
 
-fn on_stop(stop: Stop, env: &Env) -> Result<Option<Value>> {
-    let Some(turn) = env
-        .store
-        .finish_turn(env.pid, stop.prompt_id.as_deref(), env.now)?
-    else {
-        return Ok(None);
+/// A turn stopped. The pending turn goes either way, so an interrupted `/jot`
+/// turn can never claim a later turn's message; it is saved only when it is
+/// the turn that stopped (same prompt id) and has not expired. A `Stop`
+/// without a prompt id matches nothing.
+fn finish(
+    state: State,
+    prompt_id: Option<&str>,
+    session_id: &str,
+    message: Option<&str>,
+    pid: u32,
+    now: u64,
+) -> Plan {
+    let Some(Pending { turn, brief_id }) = state.pending else {
+        return Plan::default();
     };
-    let text = stop.last_assistant_message.unwrap_or_default();
-    let text = text.trim();
+    let same_turn = prompt_id == Some(turn.prompt_id.as_str());
+    if !same_turn || is_expired(turn.created, now) {
+        return Plan {
+            effects: vec![Effect::FinishTurn],
+            output: None,
+        };
+    }
+    let text = message.unwrap_or_default().trim();
     if text.is_empty() {
-        return Ok(Some(json!({
-            "systemMessage": "jot: the /jot turn ended without a brief, so nothing was saved."
-        })));
+        return Plan {
+            effects: vec![Effect::FinishTurn],
+            output: Some(Output::message(
+                "jot: the /jot turn ended without a brief, so nothing was saved.",
+            )),
+        };
     }
-    let draft = Draft {
+    let output = Output::message(format!(
+        "jot: saved brief {brief_id}. /clear to continue from it in a fresh session, or /jot drop \
+         to discard it."
+    ));
+    let waiting = Waiting {
+        id: brief_id.clone(),
+        created: now,
+    };
+    let brief = Brief {
+        id: brief_id,
         worktree: turn.worktree,
-        pid: env.pid,
-        session_id: stop.session_id,
+        pid,
+        session_id: session_id.to_owned(),
         level: turn.level,
+        created: now,
         text: text.to_owned(),
     };
-    let brief = env.store.save(draft, env.now)?;
-    env.store.set_waiting(env.pid, &brief, env.now)?;
-    Ok(Some(json!({
-        "systemMessage": format!(
-            "jot: saved brief {}. /clear to continue from it in a fresh session, or /jot drop to discard it.",
-            brief.id
-        )
-    })))
+    Plan {
+        effects: vec![
+            Effect::FinishTurn,
+            Effect::SaveBrief(brief),
+            Effect::SetWaiting(waiting),
+        ],
+        output: Some(output),
+    }
 }
 
-fn on_session_start(start: &SessionStart, env: &Env) -> Result<Option<Value>> {
-    if start.source != "clear" {
-        return Ok(None);
+/// `/clear`: the waiting pointer goes, so one `/clear` loads the brief once;
+/// the brief itself stays for `jot ls`.
+fn resume(state: State, now: u64) -> Plan {
+    if state
+        .waiting
+        .is_none_or(|waiting| is_expired(waiting.created, now))
+    {
+        return Plan::default();
     }
-    env.store.prune(env.now)?;
-    let Some(brief) = env.store.take_waiting(env.pid, env.now)? else {
-        return Ok(None);
-    };
-    let context = format!(
-        "This session continues work from the session the user just cleared, which ran in \
-         {folder}. Its handoff brief follows (jot brief {id}, {level}, written {age} ago). Take it \
-         as your starting point: check the state it describes before you rely on it, then carry \
-         on from its next steps.\n\n{text}",
-        folder = brief.worktree.display(),
-        id = brief.id,
-        level = brief.level,
-        age = age(brief.created, env.now),
-        text = brief.text,
-    );
-    Ok(Some(json!({
-        "systemMessage": format!("jot: loaded brief {} into this session.", brief.id),
-        "hookSpecificOutput": {
-            "hookEventName": "SessionStart",
-            "additionalContext": context,
-        }
-    })))
+    let output = state
+        .brief
+        .filter(|brief| !is_expired(brief.created, now))
+        .map(|brief| {
+            let context = format!(
+                "This session continues work from the session the user just cleared, which ran \
+                 in {folder}. Its handoff brief follows (jot brief {id}, {level}, written {age} \
+                 ago). Take it as your starting point: check the state it describes before you \
+                 rely on it, then carry on from its next steps.\n\n{text}",
+                folder = brief.worktree.display(),
+                id = brief.id,
+                level = brief.level,
+                age = age(brief.created, now),
+                text = brief.text,
+            );
+            Output {
+                system_message: Some(format!("jot: loaded brief {} into this session.", brief.id)),
+                ..Output::context(SESSION_START_EVENT, context)
+            }
+        });
+    Plan {
+        effects: vec![Effect::ClearWaiting],
+        output,
+    }
 }
 
 /// The `additionalContext` for a `/jot` turn: level, limit and note. The
 /// skill holds the format and rules; this says which part of them applies.
-pub fn brief_instructions(level: Level, note: Option<&str>) -> String {
+fn brief_instructions(level: Level, note: Option<&str>) -> String {
     let mut text = format!(
         "jot: write a `{level}` brief. Keep it under {limit} words, not counting the \
          \"Kept on request\" section.",
@@ -352,41 +610,12 @@ pub fn brief_instructions(level: Level, note: Option<&str>) -> String {
     text
 }
 
-/// Short age for messages and `jot ls`: `<1m`, `42m`, `5h`, `2d`.
-pub fn age(created: u64, now: u64) -> String {
-    let secs = now.saturating_sub(created);
-    match secs {
-        0..60 => "<1m".to_owned(),
-        60..3_600 => format!("{}m", secs / 60),
-        3_600..86_400 => format!("{}h", secs / 3_600),
-        _ => format!("{}d", secs / 86_400),
-    }
-}
-
-fn block(reason: &str) -> Value {
-    json!({ "decision": "block", "reason": reason })
-}
-
-/// The Claude Code process this hook runs for.
-fn claude_pid() -> u32 {
-    std::env::var("CLAUDE_PID")
-        .ok()
-        .and_then(|pid| pid.trim().parse().ok())
-        .unwrap_or_else(std::os::unix::process::parent_id)
-}
-
-/// Seconds since the Unix epoch.
-pub fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
-}
-
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use serde_json::{Value, json};
 
     use super::*;
+    use crate::brief::EXPIRY;
 
     const EXPANSION_MID_WITH_NOTE: &str =
         include_str!("../tests/fixtures/user_prompt_expansion_mid_with_note.json");
@@ -398,44 +627,96 @@ mod tests {
 
     /// The `cwd` in every fixture.
     const FIXTURE_CWD: &str = "/home/user/project";
+    /// The `prompt_id` the expansion and stop fixtures share.
+    const FIXTURE_PROMPT_ID: &str = "5040fff0-ae2c-4e21-a7dc-d1140ff1bfc9";
+    /// The `session_id` of the stop fixture.
+    const FIXTURE_STOP_SESSION: &str = "bb9ea4b7-b092-4c84-8211-f5f4c83e378e";
+    /// The `last_assistant_message` of the stop fixture.
+    const FIXTURE_BRIEF_TEXT: &str = "BRIEF mid keep the exact error";
     const PID: u32 = 4242;
     const NOW: u64 = 1_800_000_000;
+    const BRIEF_ID: &str = "abc123";
+    const OLDER_BRIEF_ID: &str = "old123";
 
-    fn env() -> (tempfile::TempDir, Env) {
-        let dir = tempfile::tempdir().unwrap();
-        let env = Env {
-            store: Store::new(dir.path()),
-            pid: PID,
-            now: NOW,
-        };
-        (dir, env)
+    fn intent(payload: &str) -> Intent {
+        Intent::from_event(Event::parse(payload).unwrap())
     }
 
-    fn fire(payload: &str, env: &Env) -> Option<Value> {
-        handle(read_event(payload.as_bytes()).unwrap(), env).unwrap()
-    }
-
-    /// The fixture with one top-level field replaced.
+    /// The fixture with one top-level field replaced, or removed for `null`.
     fn with(payload: &str, field: &str, value: Value) -> String {
         let mut payload: Value = serde_json::from_str(payload).unwrap();
-        payload[field] = value;
+        if value.is_null() {
+            payload.as_object_mut().unwrap().remove(field);
+        } else {
+            payload[field] = value;
+        }
         payload.to_string()
     }
 
-    fn worktree() -> PathBuf {
-        worktree_key(Path::new(FIXTURE_CWD))
+    fn context(output: &Output) -> &str {
+        &output
+            .hook_specific_output
+            .as_ref()
+            .unwrap()
+            .additional_context
+    }
+
+    /// The turn the mid-with-note fixture begins at `NOW`.
+    fn turn() -> Turn {
+        Turn {
+            prompt_id: FIXTURE_PROMPT_ID.to_owned(),
+            session_id: FIXTURE_STOP_SESSION.to_owned(),
+            worktree: PathBuf::from(FIXTURE_CWD),
+            level: Level::Mid,
+            created: NOW,
+        }
+    }
+
+    fn pending(turn: Turn) -> State {
+        State {
+            pending: Some(Pending {
+                turn,
+                brief_id: BRIEF_ID.to_owned(),
+            }),
+            ..State::default()
+        }
+    }
+
+    fn brief(id: &str, created: u64) -> Brief {
+        Brief {
+            id: id.to_owned(),
+            worktree: PathBuf::from(FIXTURE_CWD),
+            pid: PID,
+            session_id: FIXTURE_STOP_SESSION.to_owned(),
+            level: Level::Mid,
+            created,
+            text: FIXTURE_BRIEF_TEXT.to_owned(),
+        }
+    }
+
+    fn waiting(id: &str) -> Waiting {
+        Waiting {
+            id: id.to_owned(),
+            created: NOW,
+        }
     }
 
     #[test]
-    fn jot_with_level_and_note_passes_limit_and_note_to_the_model() {
-        let (_dir, env) = env();
-        let output = fire(EXPANSION_MID_WITH_NOTE, &env).unwrap();
-        let context = output["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap();
+    fn jot_with_level_and_note_begins_a_turn_and_passes_limit_and_note() {
+        let jot = intent(EXPANSION_MID_WITH_NOTE);
+        assert_eq!(jot.lookup(), Lookup::Nothing);
+        let plan = jot.plan(State::default(), PID, NOW);
+
+        assert_eq!(plan.effects, [Effect::BeginTurn(turn())]);
+        let output = plan.output.unwrap();
+        let context = context(&output);
         assert_eq!(
-            output["hookSpecificOutput"]["hookEventName"],
-            "UserPromptExpansion"
+            output
+                .hook_specific_output
+                .as_ref()
+                .unwrap()
+                .hook_event_name,
+            EXPANSION_EVENT
         );
         assert!(
             context.starts_with("jot: write a `mid` brief."),
@@ -452,18 +733,15 @@ mod tests {
             context.ends_with("so it must hold only the brief."),
             "{context}"
         );
-        assert!(output.get("decision").is_none());
-        assert!(output.get("systemMessage").is_none());
+        assert_eq!(output.decision, None);
+        assert_eq!(output.system_message, None);
     }
 
     #[test]
     fn jot_without_a_note_asks_for_no_kept_section() {
-        let (_dir, env) = env();
         let light = with(EXPANSION_MID_WITH_NOTE, "command_args", json!("light"));
-        let output = fire(&light, &env).unwrap();
-        let context = output["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap();
+        let output = intent(&light).plan(State::default(), PID, NOW).output;
+        let context = context(output.as_ref().unwrap());
         assert!(
             context.starts_with("jot: write a `light` brief."),
             "{context}"
@@ -476,241 +754,304 @@ mod tests {
     }
 
     #[test]
-    fn jot_without_a_prompt_id_warns_and_never_saves() {
-        let (_dir, env) = env();
-        let mut expansion: Value = serde_json::from_str(EXPANSION_MID_WITH_NOTE).unwrap();
-        expansion.as_object_mut().unwrap().remove("prompt_id");
-        let output = fire(&expansion.to_string(), &env).unwrap();
-        assert_eq!(output["systemMessage"], NO_PROMPT_ID);
-        assert!(output["hookSpecificOutput"]["additionalContext"].is_string());
-
-        let mut stop: Value = serde_json::from_str(STOP).unwrap();
-        stop.as_object_mut().unwrap().remove("prompt_id");
-        assert_eq!(fire(&stop.to_string(), &env), None);
-        assert_eq!(fire(STOP, &env), None);
-        assert_eq!(env.store.list(&worktree(), NOW).unwrap(), []);
+    fn jot_without_a_prompt_id_warns_and_begins_no_turn() {
+        let expansion = with(EXPANSION_MID_WITH_NOTE, "prompt_id", Value::Null);
+        let plan = intent(&expansion).plan(State::default(), PID, NOW);
+        assert_eq!(plan.effects, []);
+        let output = plan.output.unwrap();
+        assert_eq!(output.system_message.as_deref(), Some(NO_PROMPT_ID));
+        assert!(output.hook_specific_output.is_some());
     }
 
     #[test]
-    fn full_loop_saves_the_jot_turn_and_loads_it_after_clear() {
-        let (_dir, env) = env();
-        fire(EXPANSION_MID_WITH_NOTE, &env);
-
-        let saved = fire(STOP, &env).unwrap();
+    fn stop_of_the_jot_turn_saves_its_message_and_sets_it_waiting() {
+        let stop = intent(STOP);
+        assert_eq!(stop.lookup(), Lookup::PendingTurn);
+        let plan = stop.plan(pending(turn()), PID, NOW);
+        assert_eq!(
+            plan.effects,
+            [
+                Effect::FinishTurn,
+                Effect::SaveBrief(brief(BRIEF_ID, NOW)),
+                Effect::SetWaiting(waiting(BRIEF_ID)),
+            ]
+        );
+        let message = plan.output.unwrap().system_message.unwrap();
         assert!(
-            saved["systemMessage"]
-                .as_str()
-                .unwrap()
-                .contains("saved brief")
-        );
-        let briefs = env.store.list(&worktree(), NOW).unwrap();
-        let [brief] = briefs.as_slice() else {
-            panic!("expected one brief, got {briefs:?}");
-        };
-        assert_eq!(brief.text, "BRIEF mid keep the exact error");
-        assert_eq!(brief.level, Level::Mid);
-
-        let loaded = fire(SESSION_START_CLEAR, &env).unwrap();
-        let context = loaded["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap();
-        assert_eq!(
-            loaded["hookSpecificOutput"]["hookEventName"],
-            "SessionStart"
-        );
-        assert!(context.contains(&brief.id));
-        assert!(context.ends_with("BRIEF mid keep the exact error"));
-
-        assert_eq!(
-            fire(SESSION_START_CLEAR, &env),
-            None,
-            "a second /clear is a normal clear"
+            message.starts_with(&format!("jot: saved brief {BRIEF_ID}.")),
+            "{message}"
         );
     }
 
     #[test]
     fn stop_without_a_jot_turn_does_nothing() {
-        let (dir, env) = env();
-        assert_eq!(fire(STOP, &env), None);
-        assert!(!dir.path().join("briefs").exists());
+        assert_eq!(
+            intent(STOP).plan(State::default(), PID, NOW),
+            Plan::default()
+        );
     }
 
     #[test]
-    fn stop_of_a_later_turn_does_not_save_it() {
-        let (_dir, env) = env();
-        fire(EXPANSION_MID_WITH_NOTE, &env);
+    fn stop_of_another_turn_forgets_the_jot_turn_and_saves_nothing() {
+        let finished_only = Plan {
+            effects: vec![Effect::FinishTurn],
+            output: None,
+        };
         let later = with(STOP, "prompt_id", json!("another-prompt"));
-        assert_eq!(fire(&later, &env), None);
         assert_eq!(
-            fire(STOP, &env),
-            None,
-            "the interrupted /jot turn is forgotten"
+            intent(&later).plan(pending(turn()), PID, NOW),
+            finished_only
         );
-        assert_eq!(env.store.list(&worktree(), NOW).unwrap(), []);
+        let no_prompt_id = with(STOP, "prompt_id", Value::Null);
+        assert_eq!(
+            intent(&no_prompt_id).plan(pending(turn()), PID, NOW),
+            finished_only,
+            "a Stop without a prompt id matches no turn"
+        );
+    }
+
+    #[test]
+    fn expired_jot_turn_saves_nothing() {
+        let expired = Turn {
+            created: NOW - EXPIRY.as_secs(),
+            ..turn()
+        };
+        let plan = intent(STOP).plan(pending(expired), PID, NOW);
+        assert_eq!(plan.effects, [Effect::FinishTurn]);
+        assert_eq!(plan.output, None);
     }
 
     #[test]
     fn empty_final_message_saves_nothing_and_says_so() {
-        let (_dir, env) = env();
-        fire(EXPANSION_MID_WITH_NOTE, &env);
         let empty = with(STOP, "last_assistant_message", json!("  "));
-        let output = fire(&empty, &env).unwrap();
-        assert!(
-            output["systemMessage"]
-                .as_str()
-                .unwrap()
-                .contains("nothing was saved")
-        );
-        assert_eq!(env.store.list(&worktree(), NOW).unwrap(), []);
+        let plan = intent(&empty).plan(pending(turn()), PID, NOW);
+        assert_eq!(plan.effects, [Effect::FinishTurn]);
+        let message = plan.output.unwrap().system_message.unwrap();
+        assert!(message.contains("nothing was saved"), "{message}");
     }
 
     #[test]
-    fn clear_loads_the_brief_even_after_the_folder_changed() {
-        let (_dir, env) = env();
-        fire(EXPANSION_MID_WITH_NOTE, &env);
-        fire(STOP, &env);
-        let elsewhere = with(SESSION_START_CLEAR, "cwd", json!("/home/user/project/sub"));
-        let loaded = fire(&elsewhere, &env).unwrap();
-        let context = loaded["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap();
+    fn clear_loads_the_waiting_brief_once() {
+        let clear = intent(SESSION_START_CLEAR);
+        assert_eq!(clear.lookup(), Lookup::WaitingBrief);
+        let state = State {
+            waiting: Some(waiting(BRIEF_ID)),
+            brief: Some(brief(BRIEF_ID, NOW)),
+            ..State::default()
+        };
+        let plan = clear.plan(state, PID, NOW);
+        assert_eq!(plan.effects, [Effect::ClearWaiting]);
+        let output = plan.output.unwrap();
+        assert_eq!(
+            output
+                .hook_specific_output
+                .as_ref()
+                .unwrap()
+                .hook_event_name,
+            SESSION_START_EVENT
+        );
+        let context = context(&output);
+        assert!(context.contains(BRIEF_ID), "{context}");
+        assert!(context.ends_with(FIXTURE_BRIEF_TEXT), "{context}");
+        assert_eq!(
+            output.system_message,
+            Some(format!("jot: loaded brief {BRIEF_ID} into this session."))
+        );
+    }
+
+    #[test]
+    fn clear_names_the_folder_the_brief_was_written_in() {
+        let elsewhere = Brief {
+            worktree: PathBuf::from("/home/user/other"),
+            ..brief(BRIEF_ID, NOW)
+        };
+        let state = State {
+            waiting: Some(waiting(BRIEF_ID)),
+            brief: Some(elsewhere),
+            ..State::default()
+        };
+        let output = intent(SESSION_START_CLEAR).plan(state, PID, NOW).output;
+        let context = context(output.as_ref().unwrap());
         assert!(
-            context.contains(&format!("ran in {}.", worktree().display())),
+            context.contains("ran in /home/user/other."),
             "the brief's own folder is named: {context}"
         );
-        assert!(context.ends_with("BRIEF mid keep the exact error"));
     }
 
     #[test]
-    fn clear_in_another_claude_process_loads_nothing() {
-        let (_dir, env) = env();
-        fire(EXPANSION_MID_WITH_NOTE, &env);
-        fire(STOP, &env);
-        let other = Env {
-            store: env.store.clone(),
-            pid: PID + 1,
-            now: NOW,
-        };
-        assert_eq!(fire(SESSION_START_CLEAR, &other), None);
-    }
-
-    #[test]
-    fn session_start_other_than_clear_loads_nothing() {
-        let (_dir, env) = env();
-        fire(EXPANSION_MID_WITH_NOTE, &env);
-        fire(STOP, &env);
-        assert_eq!(fire(SESSION_START_STARTUP, &env), None);
-        assert!(
-            fire(SESSION_START_CLEAR, &env).is_some(),
-            "still waiting for /clear"
-        );
-    }
-
-    #[test]
-    fn drop_blocks_and_discards_the_waiting_brief() {
-        let (_dir, env) = env();
-        fire(EXPANSION_MID_WITH_NOTE, &env);
-        fire(STOP, &env);
-        let id = env.store.list(&worktree(), NOW).unwrap()[0].id.clone();
-
-        let output = fire(EXPANSION_DROP, &env).unwrap();
-        assert_eq!(output["decision"], "block");
+    fn clear_with_nothing_waiting_is_a_normal_clear() {
         assert_eq!(
-            output["reason"],
-            format!("jot: dropped brief {id}; the next /clear is a normal clear.")
+            intent(SESSION_START_CLEAR).plan(State::default(), PID, NOW),
+            Plan::default()
         );
-        assert_eq!(env.store.get(&id, NOW).unwrap(), None);
-        assert_eq!(fire(SESSION_START_CLEAR, &env), None);
+        let expired = State {
+            waiting: Some(Waiting {
+                created: NOW - EXPIRY.as_secs(),
+                ..waiting(BRIEF_ID)
+            }),
+            brief: Some(brief(BRIEF_ID, NOW)),
+            ..State::default()
+        };
+        assert_eq!(
+            intent(SESSION_START_CLEAR).plan(expired, PID, NOW),
+            Plan::default()
+        );
+    }
+
+    #[test]
+    fn clear_whose_brief_is_gone_only_clears_the_pointer() {
+        let state = State {
+            waiting: Some(waiting(BRIEF_ID)),
+            ..State::default()
+        };
+        let plan = intent(SESSION_START_CLEAR).plan(state, PID, NOW);
+        assert_eq!(plan.effects, [Effect::ClearWaiting]);
+        assert_eq!(plan.output, None);
+    }
+
+    #[test]
+    fn session_start_other_than_clear_is_ignored() {
+        let startup = intent(SESSION_START_STARTUP);
+        assert_eq!(startup, Intent::Ignore);
+        assert!(!startup.prunes());
+        assert_eq!(startup.lookup(), Lookup::Nothing);
+    }
+
+    #[test]
+    fn drop_discards_the_waiting_brief() {
+        let drop = intent(EXPANSION_DROP);
+        assert_eq!(drop.lookup(), Lookup::Waiting);
+        let state = State {
+            waiting: Some(waiting(BRIEF_ID)),
+            ..State::default()
+        };
+        let plan = drop.plan(state, PID, NOW);
+        assert_eq!(
+            plan.effects,
+            [
+                Effect::ClearWaiting,
+                Effect::RemoveBrief(BRIEF_ID.to_owned())
+            ]
+        );
+        let output = plan.output.unwrap();
+        assert_eq!(output.decision, Some(Decision::Block));
+        assert_eq!(
+            output.reason,
+            Some(format!(
+                "jot: dropped brief {BRIEF_ID}; the next /clear is a normal clear."
+            ))
+        );
     }
 
     #[test]
     fn drop_with_nothing_waiting_says_so() {
-        let (_dir, env) = env();
-        let output = fire(EXPANSION_DROP, &env).unwrap();
-        assert_eq!(output["decision"], "block");
-        assert!(
-            output["reason"]
-                .as_str()
-                .unwrap()
-                .contains("no brief is waiting")
-        );
+        let plan = intent(EXPANSION_DROP).plan(State::default(), PID, NOW);
+        assert_eq!(plan.effects, []);
+        let output = plan.output.unwrap();
+        assert_eq!(output.decision, Some(Decision::Block));
+        assert!(output.reason.unwrap().contains("no brief is waiting"));
     }
 
     #[test]
     fn load_makes_an_older_brief_the_waiting_one() {
-        let (_dir, env) = env();
-        let older = env
-            .store
-            .save(
-                Draft {
-                    worktree: worktree(),
-                    pid: 1,
-                    session_id: "earlier-session".to_owned(),
-                    level: Level::Light,
-                    text: "older brief".to_owned(),
-                },
-                NOW - 60,
-            )
-            .unwrap();
-        let load = with(
-            EXPANSION_DROP,
-            "command_args",
-            json!(format!("load {}", older.id)),
+        let args = json!(format!("load {OLDER_BRIEF_ID}"));
+        let load = intent(&with(EXPANSION_DROP, "command_args", args));
+        assert_eq!(load.lookup(), Lookup::Brief(OLDER_BRIEF_ID.to_owned()));
+        let state = State {
+            brief: Some(brief(OLDER_BRIEF_ID, NOW - 60)),
+            ..State::default()
+        };
+        let plan = load.plan(state, PID, NOW);
+        assert_eq!(plan.effects, [Effect::SetWaiting(waiting(OLDER_BRIEF_ID))]);
+        let output = plan.output.unwrap();
+        assert_eq!(output.decision, Some(Decision::Block));
+        assert_eq!(
+            output.reason,
+            Some(format!(
+                "jot: brief {OLDER_BRIEF_ID} (mid, written 1m ago) is waiting; /clear to \
+                 continue from it."
+            ))
         );
-
-        let output = fire(&load, &env).unwrap();
-        assert_eq!(output["decision"], "block");
-        assert!(output["reason"].as_str().unwrap().contains(&older.id));
-
-        let loaded = fire(SESSION_START_CLEAR, &env).unwrap();
-        let context = loaded["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap();
-        assert!(context.ends_with("older brief"));
     }
 
     #[test]
-    fn load_of_an_unknown_or_malformed_id_blocks_with_a_reason() {
-        let (_dir, env) = env();
-        for (args, expected) in [
-            ("load abc123", "no brief `abc123`"),
-            ("load ../etc", "is not a brief id"),
-            ("load", "say which brief"),
+    fn load_of_an_unknown_or_expired_brief_or_no_id_blocks_with_a_reason() {
+        let expired = State {
+            brief: Some(brief(OLDER_BRIEF_ID, NOW - EXPIRY.as_secs())),
+            ..State::default()
+        };
+        for (args, state, expected) in [
+            ("load abc123", State::default(), "no brief `abc123`"),
+            (
+                &*format!("load {OLDER_BRIEF_ID}"),
+                expired,
+                "it may have expired",
+            ),
+            ("load", State::default(), "say which brief"),
         ] {
-            let output = fire(&with(EXPANSION_DROP, "command_args", json!(args)), &env).unwrap();
-            assert_eq!(output["decision"], "block", "{args}");
-            let reason = output["reason"].as_str().unwrap();
+            let load = intent(&with(EXPANSION_DROP, "command_args", json!(args)));
+            let plan = load.plan(state, PID, NOW);
+            assert_eq!(plan.effects, [], "{args}");
+            let output = plan.output.unwrap();
+            assert_eq!(output.decision, Some(Decision::Block), "{args}");
+            let reason = output.reason.unwrap();
             assert!(reason.contains(expected), "{args}: {reason}");
         }
     }
 
     #[test]
-    fn other_commands_are_ignored() {
-        let (dir, env) = env();
-        let other = with(EXPANSION_MID_WITH_NOTE, "command_name", json!("review"));
-        assert_eq!(fire(&other, &env), None);
-        assert!(!dir.path().join("pending").exists());
-    }
-
-    #[test]
-    fn unknown_events_are_ignored() {
-        let payload = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash"}"#;
-        assert!(matches!(
-            read_event(payload.as_bytes()).unwrap(),
-            Event::Other
-        ));
-        assert_eq!(run(payload.as_bytes(), || unreachable!()), None);
-    }
-
-    #[test]
-    fn malformed_payload_becomes_a_system_message() {
-        let output = run("not json".as_bytes(), || unreachable!()).unwrap();
-        assert!(
-            output["systemMessage"]
-                .as_str()
-                .unwrap()
-                .starts_with("jot: parsing the hook payload")
+    fn store_failures_block_drop_and_load_and_fail_the_rest() {
+        let failed = || anyhow::anyhow!("disk on fire");
+        let drop = intent(EXPANSION_DROP).failure(failed()).unwrap().unwrap();
+        assert_eq!(drop.decision, Some(Decision::Block));
+        assert_eq!(
+            drop.reason.as_deref(),
+            Some("jot: could not drop the brief: disk on fire")
         );
+        let load = intent(&with(EXPANSION_DROP, "command_args", json!("load ../etc")));
+        let load = load.failure(failed()).unwrap().unwrap();
+        assert_eq!(
+            load.reason.as_deref(),
+            Some("jot: could not load brief `../etc`: disk on fire")
+        );
+        assert!(intent(STOP).failure(failed()).is_err());
+    }
+
+    #[test]
+    fn only_jot_commands_and_clear_prune_first() {
+        assert!(intent(EXPANSION_MID_WITH_NOTE).prunes());
+        assert!(intent(EXPANSION_DROP).prunes());
+        assert!(intent(SESSION_START_CLEAR).prunes());
+        assert!(!intent(STOP).prunes(), "not on every turn's Stop");
+    }
+
+    #[test]
+    fn other_commands_are_ignored() {
+        let other = with(EXPANSION_MID_WITH_NOTE, "command_name", json!("review"));
+        let ignored = intent(&other);
+        assert_eq!(ignored, Intent::Ignore);
+        assert_eq!(ignored.plan(State::default(), PID, NOW), Plan::default());
+    }
+
+    #[test]
+    fn unknown_events_parse_as_other() {
+        let payload = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash"}"#;
+        assert!(matches!(Event::parse(payload).unwrap(), Event::Other));
+    }
+
+    #[test]
+    fn malformed_payload_is_an_error() {
+        let err = Event::parse("not json").unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("parsing the hook payload"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn output_prints_as_compact_json_without_empty_fields() {
+        let output = Output::block("why");
+        assert_eq!(output.to_string(), r#"{"decision":"block","reason":"why"}"#);
     }
 
     #[test]
@@ -746,18 +1087,5 @@ mod tests {
         ] {
             assert_eq!(Request::parse(args), expected, "{args:?}");
         }
-    }
-
-    #[test]
-    fn ages_are_short() {
-        assert_eq!(age(NOW, NOW + 59), "<1m");
-        assert_eq!(age(NOW, NOW + 42 * 60), "42m");
-        assert_eq!(age(NOW, NOW + 5 * 3_600), "5h");
-        assert_eq!(age(NOW, NOW + 2 * 86_400), "2d");
-        assert_eq!(
-            age(NOW, NOW - 10),
-            "<1m",
-            "a clock step back is not negative"
-        );
     }
 }

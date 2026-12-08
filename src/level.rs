@@ -33,6 +33,7 @@ pub enum Level {
 
 impl Level {
     /// The most words the brief may use, the "Kept on request" section aside.
+    #[must_use]
     pub const fn word_limit(self) -> u32 {
         match self {
             Self::Light => LIGHT_WORDS,
@@ -42,6 +43,7 @@ impl Level {
     }
 
     /// The name the user types, as in `/jot detailed`.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Light => "light",
