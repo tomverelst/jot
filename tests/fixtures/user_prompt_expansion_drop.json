@@ -1,0 +1,13 @@
+{
+  "session_id": "b7e328a0-1170-45a9-8afb-85703e72b91d",
+  "transcript_path": "/home/user/.claude/projects/-home-user-project/b7e328a0-1170-45a9-8afb-85703e72b91d.jsonl",
+  "cwd": "/home/user/project",
+  "prompt_id": "64196955-b776-4229-99cd-39bba8216da8",
+  "permission_mode": "auto",
+  "hook_event_name": "UserPromptExpansion",
+  "expansion_type": "slash_command",
+  "command_name": "jot:jot",
+  "command_args": "drop",
+  "command_source": "plugin",
+  "prompt": "/jot:jot drop"
+}
