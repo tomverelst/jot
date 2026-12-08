@@ -36,7 +36,7 @@ jot/
 │   ├── main.rs          # clap: meter, hook, ls, show, drop, install
 │   ├── hook.rs          # UserPromptExpansion, Stop, SessionStart
 │   ├── meter.rs
-│   ├── store.rs         # ~/.jot/briefs, keyed by worktree + claude pid
+│   ├── store.rs         # ~/.claude/jot, keyed by worktree + claude pid
 │   ├── recall.rs        # transcript -> searchable text copy
 │   └── level.rs
 ├── tests/
@@ -70,14 +70,14 @@ jot install   # optional, for the meter
 
 ## v0.1: the core loop
 
-- [ ] Scaffold: Cargo crate, plugin folder, `marketplace.json`, xtask, Justfile, toolchain.toml, rustfmt, pedantic clippy
-- [ ] `/jot` skill: brief format (Core, Kept on request, level sections) and rules
-- [ ] `jot hook` on `UserPromptExpansion`: parse level and note, pass the size limit to the model
-- [ ] `jot hook` on `Stop`: save `last_assistant_message` as the brief
-- [ ] `jot hook` on `SessionStart` (`source: clear`): inject the brief as `additionalContext`
-- [ ] Store: `~/claude/jot/briefs`, keyed by worktree and Claude pid, 48h expiry
-- [ ] `/jot drop` and `/jot load <id>` handled in the hook, no model turn
-- [ ] CLI: `jot ls`, `jot show <id>`, `jot drop <id>`
+- [x] Scaffold: Cargo crate, plugin folder, `marketplace.json`, xtask, Justfile, toolchain.toml, rustfmt, pedantic clippy
+- [x] `/jot` skill: brief format (Core, Kept on request, level sections) and rules
+- [x] `jot hook` on `UserPromptExpansion`: parse level and note, pass the size limit to the model
+- [x] `jot hook` on `Stop`: save `last_assistant_message` as the brief
+- [x] `jot hook` on `SessionStart` (`source: clear`): inject the brief as `additionalContext`
+- [x] Store: `~/.claude/jot`, keyed by worktree and Claude pid, 48h expiry
+- [x] `/jot drop` and `/jot load <id>` handled in the hook, no model turn
+- [x] CLI: `jot ls`, `jot show <id>`, `jot drop <id>`
 
 ## v0.2: quality of life
 
