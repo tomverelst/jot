@@ -340,9 +340,10 @@ pub fn brief_instructions(level: Level, note: Option<&str>) -> String {
     match note {
         Some(note) => {
             text.push_str(
-                " The user asked to keep the following. Put it under \"Kept on request\", \
-                 complete and exact (quote errors, commands and values verbatim), and never \
-                 trim it to meet the limit:\n\n",
+                " The request below names what the user wants kept. Under \"Kept on \
+                 request\", give the thing it names, not the request itself: the actual \
+                 error, command, value or wording, complete and exact. Never trim it to meet \
+                 the limit. The request:\n\n",
             );
             text.push_str(note);
         }
@@ -449,7 +450,8 @@ mod tests {
             context.contains("\n\nkeep the exact error\n\n"),
             "the note is passed verbatim on its own: {context}"
         );
-        assert!(context.contains("never trim it"), "{context}");
+        assert!(context.contains("Never trim it"), "{context}");
+        assert!(context.contains("not the request itself"), "{context}");
         assert!(
             context.ends_with("so it must hold only the brief."),
             "{context}"

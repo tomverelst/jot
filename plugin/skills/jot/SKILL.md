@@ -82,9 +82,10 @@ has nothing to say instead of padding it.
 
 ### Kept on request
 
-Only when the user named something to keep. Put it here complete and exact:
-quote errors, commands, values and wording verbatim, and never shorten this
-section to meet the limit.
+Only when the user named something to keep. Put here the thing they named, not
+their request: for `/jot keep the exact error`, the error itself. Make it
+complete and exact, quoting errors, commands, values and wording verbatim, and
+never shorten this section to meet the limit.
 
 ### `mid` adds
 
