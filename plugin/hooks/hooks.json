@@ -1,0 +1,39 @@
+{
+  "description": "Every event runs `jot hook`, which reads the payload on stdin and decides what to do",
+  "hooks": {
+    "UserPromptExpansion": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jot hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jot hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jot hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "jot",
+  "owner": {
+    "name": "Tom Verelst"
+  },
+  "metadata": {
+    "description": "jot: compress a long Claude Code session into a short handoff brief, /clear, and carry on"
+  },
+  "plugins": [
+    {
+      "name": "jot",
+      "source": "./plugin",
+      "description": "Write a handoff brief with /jot; the next /clear starts a fresh session from it"
+    }
+  ]
+}
