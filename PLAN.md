@@ -33,13 +33,20 @@ CLI:
 jot/
 ├── Cargo.toml
 ├── src/
-│   ├── main.rs          # clap: meter, hook, ls, show, drop, install
-│   ├── hook.rs          # UserPromptExpansion, Stop, SessionStart
+│   ├── main.rs          # binary: clap, calls `Jot`, prints the result
+│   ├── lib.rs           # library crate `jot`
+│   ├── jot.rs           # `Jot`: wires store, hook core and clock
+│   ├── hook.rs          # sans-io core: event + state + time -> plan
+│   ├── store.rs         # edge: ~/.claude/jot, keyed by worktree + claude pid
+│   ├── brief.rs         # brief, turn, waiting records and expiry
+│   ├── format.rs        # `jot ls` listing, summary, age
+│   ├── clock.rs
+│   ├── level.rs
 │   ├── meter.rs
-│   ├── store.rs         # ~/.claude/jot, keyed by worktree + claude pid
-│   ├── recall.rs        # transcript -> searchable text copy
-│   └── level.rs
+│   └── recall.rs        # transcript -> searchable text copy
 ├── tests/
+│   ├── core_loop.rs     # the binary's stdin/stdout contract
+│   ├── jot.rs           # the loop through the library
 │   └── fixtures/        # captured hook payloads (JSON)
 ├── .claude-plugin/
 │   └── marketplace.json # points at ./plugin
@@ -58,7 +65,7 @@ jot/
 ```
 
 The plugin is config only (skill and hook wiring).
-All logic lives in the binary, which must be on `PATH`.
+All logic lives in the `jot` crate; the binary must be on `PATH`.
 
 ## Install
 
