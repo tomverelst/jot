@@ -1,5 +1,4 @@
-//! [`Jot`]: the store, the hook core and a clock, wired for one Claude Code
-//! process.
+//! [`Jot`]: the store, the hook core and a clock, wired together.
 
 use std::io::Read;
 use std::path::Path;
@@ -9,57 +8,45 @@ use anyhow::{Context, Result, bail};
 use crate::brief::Brief;
 use crate::clock::Clock;
 use crate::format::{Listed, Listing};
-use crate::hook::{Event, Intent, Output};
+use crate::hook::{Event, Inputs, Intent, Output};
 use crate::store::{Store, worktree_key};
 
 /// Environment variable Claude Code sets for its hooks to the pid of the
 /// Claude Code process.
 const CLAUDE_PID_ENV: &str = "CLAUDE_PID";
 
-/// `jot` for one Claude Code process: every operation the CLI offers.
+/// Every operation `jot` offers, over one store and one clock.
 #[derive(Debug, Clone)]
 pub struct Jot {
     store: Store,
-    pid: u32,
     clock: Clock,
 }
 
 impl Jot {
-    /// `jot` over `store`, for Claude process `pid`, telling time by `clock`.
+    /// `jot` over `store`, telling time by `clock`.
     #[must_use]
-    pub fn new(store: Store, pid: u32, clock: Clock) -> Self {
-        Self { store, pid, clock }
+    pub fn new(store: Store, clock: Clock) -> Self {
+        Self { store, clock }
     }
 
-    /// `jot` as the process environment sets it up: the default store, the
-    /// Claude pid and the system clock.
-    ///
-    /// The Claude process is `$CLAUDE_PID`, which Claude Code sets for its
-    /// hooks, falling back to the parent process: the hook's shell execs
-    /// `jot hook`, so that is Claude Code too.
+    /// `jot` as the process environment sets it up: the default store and
+    /// the system clock.
     ///
     /// # Errors
     ///
     /// When neither `JOT_DIR` nor `HOME` names a place for the store.
     pub fn from_env() -> Result<Self> {
-        let pid = std::env::var(CLAUDE_PID_ENV)
-            .ok()
-            .and_then(|pid| pid.trim().parse().ok())
-            .unwrap_or_else(std::os::unix::process::parent_id);
-        Ok(Self::new(
-            Store::new(Store::default_root()?),
-            pid,
-            Clock::System,
-        ))
+        Ok(Self::new(Store::new(Store::default_root()?), Clock::System))
     }
 
-    /// Act on one hook event and return the output to print, if any.
+    /// Act on one hook event in Claude Code process `pid` and return the
+    /// output to print, if any.
     ///
     /// # Errors
     ///
     /// When the store cannot be read or written, except for `/jot drop` and
     /// `/jot load`, which answer that with a reason in the output.
-    pub fn hook(&self, event: Event) -> Result<Option<Output>> {
+    pub fn hook(&self, pid: u32, event: Event) -> Result<Option<Output>> {
         let mut intent = Intent::from_event(event);
         if let Intent::Write { worktree, .. } = &mut intent {
             *worktree = worktree_key(worktree);
@@ -68,15 +55,17 @@ impl Jot {
         if intent.prunes() {
             self.store.prune(now)?;
         }
-        let planned = self
-            .store
-            .load(self.pid, &intent.lookup(), now)
-            .and_then(|state| {
-                let plan = intent.plan(state, self.pid, now);
-                self.store.apply(self.pid, &plan.effects)?;
-                Ok(plan.output)
-            });
-        planned.or_else(|err| intent.failure(err))
+        self.plan_and_apply(&intent, pid, now)
+            .or_else(|err| intent.failure(err))
+    }
+
+    /// Load what `intent` needs, plan, apply the effects, return the output.
+    fn plan_and_apply(&self, intent: &Intent, pid: u32, now: u64) -> Result<Option<Output>> {
+        let state = self.store.load(pid, &intent.lookup())?;
+        let new_id = self.store.fresh_id(pid, now)?;
+        let plan = intent.plan(state, Inputs { pid, now, new_id });
+        self.store.apply(pid, &plan.effects)?;
+        Ok(plan.output)
     }
 
     /// `jot ls`: the briefs written in `cwd`, newest first.
@@ -133,6 +122,10 @@ impl Jot {
 /// that `jot` builds, and return the output to print, if any. `jot` is only
 /// called for an event `jot` handles.
 ///
+/// The hook runs for the Claude process in `$CLAUDE_PID`, which Claude Code
+/// sets for its hooks, falling back to the parent process: the hook's shell
+/// execs `jot hook`, so that is Claude Code too.
+///
 /// A hook must never break the user's session, so this never fails: an error
 /// becomes a `systemMessage` the user sees, and the caller exits 0. Exit 2
 /// would block the prompt and any other code is only visible in debug output.
@@ -144,7 +137,15 @@ pub fn run_hook(mut input: impl Read, jot: impl FnOnce() -> Result<Jot>) -> Opti
         .and_then(|_| Event::parse(&payload))
         .and_then(|event| match event {
             Event::Other => Ok(None),
-            event => jot()?.hook(event),
+            event => jot()?.hook(claude_pid(), event),
         });
     outcome.unwrap_or_else(|err| Some(Output::message(format!("jot: {err:#}"))))
+}
+
+/// The Claude Code process this hook runs for.
+fn claude_pid() -> u32 {
+    std::env::var(CLAUDE_PID_ENV)
+        .ok()
+        .and_then(|pid| pid.trim().parse().ok())
+        .unwrap_or_else(std::os::unix::process::parent_id)
 }

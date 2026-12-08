@@ -44,10 +44,11 @@ fn context(output: &Output) -> &str {
         .additional_context
 }
 
-/// Run `/jot` and its `Stop` in `jot`'s process; returns the saved brief's id.
-fn jot_and_stop(jot: &Jot) -> String {
-    jot.hook(event(EXPANSION_MID_WITH_NOTE)).unwrap();
-    jot.hook(event(STOP)).unwrap();
+/// Run `/jot` and its `Stop` in Claude process `pid`; returns the saved
+/// brief's id.
+fn jot_and_stop(jot: &Jot, pid: u32) -> String {
+    jot.hook(pid, event(EXPANSION_MID_WITH_NOTE)).unwrap();
+    jot.hook(pid, event(STOP)).unwrap();
     let listing = jot.list(Path::new(FIXTURE_CWD)).unwrap();
     listing.briefs.first().unwrap().brief.id.clone()
 }
@@ -55,12 +56,12 @@ fn jot_and_stop(jot: &Jot) -> String {
 #[test]
 fn full_loop_saves_the_jot_turn_and_loads_it_after_clear() {
     let dir = tempfile::tempdir().unwrap();
-    let jot = Jot::new(Store::new(dir.path()), PID, Clock::Fixed(NOW));
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
 
-    let expansion = jot.hook(event(EXPANSION_MID_WITH_NOTE)).unwrap();
+    let expansion = jot.hook(PID, event(EXPANSION_MID_WITH_NOTE)).unwrap();
     assert!(context(expansion.as_ref().unwrap()).contains("keep the exact error"));
 
-    let saved = jot.hook(event(STOP)).unwrap().unwrap();
+    let saved = jot.hook(PID, event(STOP)).unwrap().unwrap();
     assert!(saved.system_message.unwrap().contains("saved brief"));
     let listing = jot.list(Path::new(FIXTURE_CWD)).unwrap();
     let [listed] = listing.briefs.as_slice() else {
@@ -72,13 +73,13 @@ fn full_loop_saves_the_jot_turn_and_loads_it_after_clear() {
     assert_eq!(listed.brief.pid, PID);
     assert_eq!(jot.show(&listed.brief.id).unwrap(), listed.brief);
 
-    let loaded = jot.hook(event(SESSION_START_CLEAR)).unwrap().unwrap();
+    let loaded = jot.hook(PID, event(SESSION_START_CLEAR)).unwrap().unwrap();
     let context = context(&loaded);
     assert!(context.contains(&listed.brief.id), "{context}");
     assert!(context.ends_with(FIXTURE_BRIEF_TEXT), "{context}");
 
     assert_eq!(
-        jot.hook(event(SESSION_START_CLEAR)).unwrap(),
+        jot.hook(PID, event(SESSION_START_CLEAR)).unwrap(),
         None,
         "a second /clear is a normal clear"
     );
@@ -92,30 +93,32 @@ fn full_loop_saves_the_jot_turn_and_loads_it_after_clear() {
 #[test]
 fn clear_in_another_claude_process_loads_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let jot = Jot::new(Store::new(dir.path()), PID, Clock::Fixed(NOW));
-    let other = Jot::new(Store::new(dir.path()), OTHER_PID, Clock::Fixed(NOW));
-    jot_and_stop(&jot);
-    assert_eq!(other.hook(event(SESSION_START_CLEAR)).unwrap(), None);
-    assert!(jot.hook(event(SESSION_START_CLEAR)).unwrap().is_some());
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    jot_and_stop(&jot, PID);
+    assert_eq!(
+        jot.hook(OTHER_PID, event(SESSION_START_CLEAR)).unwrap(),
+        None
+    );
+    assert!(jot.hook(PID, event(SESSION_START_CLEAR)).unwrap().is_some());
 }
 
 #[test]
 fn stop_without_a_jot_turn_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let jot = Jot::new(Store::new(dir.path()), PID, Clock::Fixed(NOW));
-    assert_eq!(jot.hook(event(STOP)).unwrap(), None);
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    assert_eq!(jot.hook(PID, event(STOP)).unwrap(), None);
     assert!(!dir.path().join("briefs").exists());
 }
 
 #[test]
 fn an_interrupted_jot_turn_is_forgotten() {
     let dir = tempfile::tempdir().unwrap();
-    let jot = Jot::new(Store::new(dir.path()), PID, Clock::Fixed(NOW));
-    jot.hook(event(EXPANSION_MID_WITH_NOTE)).unwrap();
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    jot.hook(PID, event(EXPANSION_MID_WITH_NOTE)).unwrap();
     let later = with(STOP, "prompt_id", json!("another-prompt"));
-    assert_eq!(jot.hook(event(&later)).unwrap(), None);
+    assert_eq!(jot.hook(PID, event(&later)).unwrap(), None);
     assert_eq!(
-        jot.hook(event(STOP)).unwrap(),
+        jot.hook(PID, event(STOP)).unwrap(),
         None,
         "the interrupted /jot turn is gone"
     );
@@ -125,21 +128,21 @@ fn an_interrupted_jot_turn_is_forgotten() {
 #[test]
 fn jot_without_a_prompt_id_never_saves() {
     let dir = tempfile::tempdir().unwrap();
-    let jot = Jot::new(Store::new(dir.path()), PID, Clock::Fixed(NOW));
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
     let expansion = with(EXPANSION_MID_WITH_NOTE, "prompt_id", Value::Null);
-    let warned = jot.hook(event(&expansion)).unwrap().unwrap();
+    let warned = jot.hook(PID, event(&expansion)).unwrap().unwrap();
     assert!(warned.system_message.is_some());
-    assert_eq!(jot.hook(event(STOP)).unwrap(), None);
+    assert_eq!(jot.hook(PID, event(STOP)).unwrap(), None);
     assert_eq!(jot.list(Path::new(FIXTURE_CWD)).unwrap().briefs, []);
 }
 
 #[test]
 fn drop_blocks_and_discards_the_waiting_brief() {
     let dir = tempfile::tempdir().unwrap();
-    let jot = Jot::new(Store::new(dir.path()), PID, Clock::Fixed(NOW));
-    let id = jot_and_stop(&jot);
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    let id = jot_and_stop(&jot, PID);
 
-    let dropped = jot.hook(event(EXPANSION_DROP)).unwrap().unwrap();
+    let dropped = jot.hook(PID, event(EXPANSION_DROP)).unwrap().unwrap();
     assert_eq!(dropped.decision, Some(Decision::Block));
     assert_eq!(
         dropped.reason,
@@ -148,30 +151,26 @@ fn drop_blocks_and_discards_the_waiting_brief() {
         ))
     );
     assert!(jot.show(&id).is_err());
-    assert_eq!(jot.hook(event(SESSION_START_CLEAR)).unwrap(), None);
+    assert_eq!(jot.hook(PID, event(SESSION_START_CLEAR)).unwrap(), None);
 }
 
 #[test]
 fn load_makes_an_older_brief_the_waiting_one() {
     let dir = tempfile::tempdir().unwrap();
-    let earlier = Jot::new(
-        Store::new(dir.path()),
-        OTHER_PID,
-        Clock::Fixed(NOW - MINUTE),
-    );
-    let older = jot_and_stop(&earlier);
-    let jot = Jot::new(Store::new(dir.path()), PID, Clock::Fixed(NOW));
+    let earlier = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW - MINUTE));
+    let older = jot_and_stop(&earlier, OTHER_PID);
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
     let load = with(
         EXPANSION_DROP,
         "command_args",
         json!(format!("load {older}")),
     );
 
-    let output = jot.hook(event(&load)).unwrap().unwrap();
+    let output = jot.hook(PID, event(&load)).unwrap().unwrap();
     assert_eq!(output.decision, Some(Decision::Block));
     assert!(output.reason.unwrap().contains(&older));
 
-    let loaded = jot.hook(event(SESSION_START_CLEAR)).unwrap().unwrap();
+    let loaded = jot.hook(PID, event(SESSION_START_CLEAR)).unwrap().unwrap();
     let context = context(&loaded);
     assert!(context.contains(&older), "{context}");
 }
@@ -179,9 +178,9 @@ fn load_makes_an_older_brief_the_waiting_one() {
 #[test]
 fn load_of_a_malformed_id_blocks_with_the_reason() {
     let dir = tempfile::tempdir().unwrap();
-    let jot = Jot::new(Store::new(dir.path()), PID, Clock::Fixed(NOW));
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
     let load = with(EXPANSION_DROP, "command_args", json!("load ../etc"));
-    let output = jot.hook(event(&load)).unwrap().unwrap();
+    let output = jot.hook(PID, event(&load)).unwrap().unwrap();
     assert_eq!(output.decision, Some(Decision::Block));
     let reason = output.reason.unwrap();
     assert!(reason.contains("is not a brief id"), "{reason}");
@@ -190,9 +189,9 @@ fn load_of_a_malformed_id_blocks_with_the_reason() {
 #[test]
 fn other_commands_write_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let jot = Jot::new(Store::new(dir.path()), PID, Clock::Fixed(NOW));
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
     let other = with(EXPANSION_MID_WITH_NOTE, "command_name", json!("review"));
-    assert_eq!(jot.hook(event(&other)).unwrap(), None);
+    assert_eq!(jot.hook(PID, event(&other)).unwrap(), None);
     assert!(!dir.path().join("pending").exists());
 }
 
@@ -221,8 +220,8 @@ fn a_jot_that_cannot_be_built_becomes_a_system_message() {
 #[test]
 fn show_and_drop_of_an_unknown_brief_fail() {
     let dir = tempfile::tempdir().unwrap();
-    let jot = Jot::new(Store::new(dir.path()), PID, Clock::Fixed(NOW));
-    let id = jot_and_stop(&jot);
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    let id = jot_and_stop(&jot, PID);
     jot.discard(&id).unwrap();
     for err in [jot.show(&id).unwrap_err(), jot.discard(&id).unwrap_err()] {
         assert!(err.to_string().starts_with("no brief"), "{err}");

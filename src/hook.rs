@@ -18,8 +18,8 @@
 //!
 //! An [`Event`] becomes an [`Intent`]. The intent names the [`Lookup`] it
 //! needs; the edge reads that into a [`State`], and [`Intent::plan`] turns it
-//! into a [`Plan`]: the [`Effect`]s for the edge to apply and the [`Output`]
-//! to print.
+//! and the run's [`Inputs`] (pid, time, a free brief id) into a [`Plan`]: the
+//! [`Effect`]s for the edge to apply and the [`Output`] to print.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -192,8 +192,8 @@ pub(crate) enum Intent {
         /// The turn's final assistant message.
         message: Option<String>,
     },
-    /// `/clear`: load the waiting brief.
-    Resume,
+    /// `/clear`: load the waiting brief into the fresh session.
+    LoadAfterClear,
 }
 
 /// What the edge reads from the store before the core plans.
@@ -201,7 +201,7 @@ pub(crate) enum Intent {
 pub(crate) enum Lookup {
     /// Nothing.
     Nothing,
-    /// This process's pending turn and, if there is one, a free brief id.
+    /// This process's pending turn.
     PendingTurn,
     /// This process's waiting pointer.
     Waiting,
@@ -216,20 +216,23 @@ pub(crate) enum Lookup {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct State {
     /// The `/jot` turn in flight.
-    pub pending: Option<Pending>,
+    pub pending: Option<Turn>,
     /// The pointer to the brief the next `/clear` loads.
     pub waiting: Option<Waiting>,
     /// The brief looked up: by id, or the one `waiting` names.
     pub brief: Option<Brief>,
 }
 
-/// A `/jot` turn in flight, with the id its brief gets if it is saved.
+/// What a hook run brings besides the event and the store's state, like the
+/// time: the core decides whether it uses them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Pending {
-    /// The turn.
-    pub turn: Turn,
-    /// An id no brief in the store has.
-    pub brief_id: String,
+pub(crate) struct Inputs {
+    /// The Claude Code process the hook runs for.
+    pub pid: u32,
+    /// The current time, in seconds since the Unix epoch.
+    pub now: u64,
+    /// An id no brief in the store has, for a brief this run may save.
+    pub new_id: String,
 }
 
 /// A change to this Claude process's records in the store.
@@ -342,7 +345,7 @@ impl Intent {
                 session_id: stop.session_id,
                 message: stop.last_assistant_message,
             },
-            Event::SessionStart(start) if start.source == SOURCE_CLEAR => Self::Resume,
+            Event::SessionStart(start) if start.source == SOURCE_CLEAR => Self::LoadAfterClear,
             Event::SessionStart(_) | Event::Other => Self::Ignore,
         }
     }
@@ -378,13 +381,14 @@ impl Intent {
             Self::Drop => Lookup::Waiting,
             Self::Load(id) => Lookup::Brief(id.clone()),
             Self::Finish { .. } => Lookup::PendingTurn,
-            Self::Resume => Lookup::WaitingBrief,
+            Self::LoadAfterClear => Lookup::WaitingBrief,
         }
     }
 
-    /// The plan for this intent, given the [`State`] its [`Lookup`] found,
-    /// in Claude process `pid` at `now`.
-    pub(crate) fn plan(&self, state: State, pid: u32, now: u64) -> Plan {
+    /// The plan for this intent, given the [`State`] its [`Lookup`] found
+    /// and this run's [`Inputs`].
+    pub(crate) fn plan(&self, state: State, inputs: Inputs) -> Plan {
+        let now = inputs.now;
         match self {
             Self::Ignore => Plan::default(),
             Self::Write {
@@ -455,10 +459,9 @@ impl Intent {
                 prompt_id.as_deref(),
                 session_id,
                 message.as_deref(),
-                pid,
-                now,
+                inputs,
             ),
-            Self::Resume => resume(state, now),
+            Self::LoadAfterClear => load_after_clear(state, now),
         }
     }
 
@@ -499,10 +502,10 @@ fn finish(
     prompt_id: Option<&str>,
     session_id: &str,
     message: Option<&str>,
-    pid: u32,
-    now: u64,
+    inputs: Inputs,
 ) -> Plan {
-    let Some(Pending { turn, brief_id }) = state.pending else {
+    let Inputs { pid, now, new_id } = inputs;
+    let Some(turn) = state.pending else {
         return Plan::default();
     };
     let same_turn = prompt_id == Some(turn.prompt_id.as_str());
@@ -522,15 +525,15 @@ fn finish(
         };
     }
     let output = Output::message(format!(
-        "jot: saved brief {brief_id}. /clear to continue from it in a fresh session, or /jot drop \
+        "jot: saved brief {new_id}. /clear to continue from it in a fresh session, or /jot drop \
          to discard it."
     ));
     let waiting = Waiting {
-        id: brief_id.clone(),
+        id: new_id.clone(),
         created: now,
     };
     let brief = Brief {
-        id: brief_id,
+        id: new_id,
         worktree: turn.worktree,
         pid,
         session_id: session_id.to_owned(),
@@ -550,7 +553,7 @@ fn finish(
 
 /// `/clear`: the waiting pointer goes, so one `/clear` loads the brief once;
 /// the brief itself stays for `jot ls`.
-fn resume(state: State, now: u64) -> Plan {
+fn load_after_clear(state: State, now: u64) -> Plan {
     if state
         .waiting
         .is_none_or(|waiting| is_expired(waiting.created, now))
@@ -674,11 +677,17 @@ mod tests {
 
     fn pending(turn: Turn) -> State {
         State {
-            pending: Some(Pending {
-                turn,
-                brief_id: BRIEF_ID.to_owned(),
-            }),
+            pending: Some(turn),
             ..State::default()
+        }
+    }
+
+    /// A run in process `PID` at `NOW`, with `BRIEF_ID` free for a new brief.
+    fn inputs() -> Inputs {
+        Inputs {
+            pid: PID,
+            now: NOW,
+            new_id: BRIEF_ID.to_owned(),
         }
     }
 
@@ -705,7 +714,7 @@ mod tests {
     fn jot_with_level_and_note_begins_a_turn_and_passes_limit_and_note() {
         let jot = intent(EXPANSION_MID_WITH_NOTE);
         assert_eq!(jot.lookup(), Lookup::Nothing);
-        let plan = jot.plan(State::default(), PID, NOW);
+        let plan = jot.plan(State::default(), inputs());
 
         assert_eq!(plan.effects, [Effect::BeginTurn(turn())]);
         let output = plan.output.unwrap();
@@ -740,7 +749,7 @@ mod tests {
     #[test]
     fn jot_without_a_note_asks_for_no_kept_section() {
         let light = with(EXPANSION_MID_WITH_NOTE, "command_args", json!("light"));
-        let output = intent(&light).plan(State::default(), PID, NOW).output;
+        let output = intent(&light).plan(State::default(), inputs()).output;
         let context = context(output.as_ref().unwrap());
         assert!(
             context.starts_with("jot: write a `light` brief."),
@@ -756,7 +765,7 @@ mod tests {
     #[test]
     fn jot_without_a_prompt_id_warns_and_begins_no_turn() {
         let expansion = with(EXPANSION_MID_WITH_NOTE, "prompt_id", Value::Null);
-        let plan = intent(&expansion).plan(State::default(), PID, NOW);
+        let plan = intent(&expansion).plan(State::default(), inputs());
         assert_eq!(plan.effects, []);
         let output = plan.output.unwrap();
         assert_eq!(output.system_message.as_deref(), Some(NO_PROMPT_ID));
@@ -767,7 +776,7 @@ mod tests {
     fn stop_of_the_jot_turn_saves_its_message_and_sets_it_waiting() {
         let stop = intent(STOP);
         assert_eq!(stop.lookup(), Lookup::PendingTurn);
-        let plan = stop.plan(pending(turn()), PID, NOW);
+        let plan = stop.plan(pending(turn()), inputs());
         assert_eq!(
             plan.effects,
             [
@@ -786,7 +795,7 @@ mod tests {
     #[test]
     fn stop_without_a_jot_turn_does_nothing() {
         assert_eq!(
-            intent(STOP).plan(State::default(), PID, NOW),
+            intent(STOP).plan(State::default(), inputs()),
             Plan::default()
         );
     }
@@ -799,12 +808,12 @@ mod tests {
         };
         let later = with(STOP, "prompt_id", json!("another-prompt"));
         assert_eq!(
-            intent(&later).plan(pending(turn()), PID, NOW),
+            intent(&later).plan(pending(turn()), inputs()),
             finished_only
         );
         let no_prompt_id = with(STOP, "prompt_id", Value::Null);
         assert_eq!(
-            intent(&no_prompt_id).plan(pending(turn()), PID, NOW),
+            intent(&no_prompt_id).plan(pending(turn()), inputs()),
             finished_only,
             "a Stop without a prompt id matches no turn"
         );
@@ -816,7 +825,7 @@ mod tests {
             created: NOW - EXPIRY.as_secs(),
             ..turn()
         };
-        let plan = intent(STOP).plan(pending(expired), PID, NOW);
+        let plan = intent(STOP).plan(pending(expired), inputs());
         assert_eq!(plan.effects, [Effect::FinishTurn]);
         assert_eq!(plan.output, None);
     }
@@ -824,7 +833,7 @@ mod tests {
     #[test]
     fn empty_final_message_saves_nothing_and_says_so() {
         let empty = with(STOP, "last_assistant_message", json!("  "));
-        let plan = intent(&empty).plan(pending(turn()), PID, NOW);
+        let plan = intent(&empty).plan(pending(turn()), inputs());
         assert_eq!(plan.effects, [Effect::FinishTurn]);
         let message = plan.output.unwrap().system_message.unwrap();
         assert!(message.contains("nothing was saved"), "{message}");
@@ -839,7 +848,7 @@ mod tests {
             brief: Some(brief(BRIEF_ID, NOW)),
             ..State::default()
         };
-        let plan = clear.plan(state, PID, NOW);
+        let plan = clear.plan(state, inputs());
         assert_eq!(plan.effects, [Effect::ClearWaiting]);
         let output = plan.output.unwrap();
         assert_eq!(
@@ -870,7 +879,7 @@ mod tests {
             brief: Some(elsewhere),
             ..State::default()
         };
-        let output = intent(SESSION_START_CLEAR).plan(state, PID, NOW).output;
+        let output = intent(SESSION_START_CLEAR).plan(state, inputs()).output;
         let context = context(output.as_ref().unwrap());
         assert!(
             context.contains("ran in /home/user/other."),
@@ -881,7 +890,7 @@ mod tests {
     #[test]
     fn clear_with_nothing_waiting_is_a_normal_clear() {
         assert_eq!(
-            intent(SESSION_START_CLEAR).plan(State::default(), PID, NOW),
+            intent(SESSION_START_CLEAR).plan(State::default(), inputs()),
             Plan::default()
         );
         let expired = State {
@@ -893,7 +902,7 @@ mod tests {
             ..State::default()
         };
         assert_eq!(
-            intent(SESSION_START_CLEAR).plan(expired, PID, NOW),
+            intent(SESSION_START_CLEAR).plan(expired, inputs()),
             Plan::default()
         );
     }
@@ -904,7 +913,7 @@ mod tests {
             waiting: Some(waiting(BRIEF_ID)),
             ..State::default()
         };
-        let plan = intent(SESSION_START_CLEAR).plan(state, PID, NOW);
+        let plan = intent(SESSION_START_CLEAR).plan(state, inputs());
         assert_eq!(plan.effects, [Effect::ClearWaiting]);
         assert_eq!(plan.output, None);
     }
@@ -925,7 +934,7 @@ mod tests {
             waiting: Some(waiting(BRIEF_ID)),
             ..State::default()
         };
-        let plan = drop.plan(state, PID, NOW);
+        let plan = drop.plan(state, inputs());
         assert_eq!(
             plan.effects,
             [
@@ -945,7 +954,7 @@ mod tests {
 
     #[test]
     fn drop_with_nothing_waiting_says_so() {
-        let plan = intent(EXPANSION_DROP).plan(State::default(), PID, NOW);
+        let plan = intent(EXPANSION_DROP).plan(State::default(), inputs());
         assert_eq!(plan.effects, []);
         let output = plan.output.unwrap();
         assert_eq!(output.decision, Some(Decision::Block));
@@ -961,7 +970,7 @@ mod tests {
             brief: Some(brief(OLDER_BRIEF_ID, NOW - 60)),
             ..State::default()
         };
-        let plan = load.plan(state, PID, NOW);
+        let plan = load.plan(state, inputs());
         assert_eq!(plan.effects, [Effect::SetWaiting(waiting(OLDER_BRIEF_ID))]);
         let output = plan.output.unwrap();
         assert_eq!(output.decision, Some(Decision::Block));
@@ -990,7 +999,7 @@ mod tests {
             ("load", State::default(), "say which brief"),
         ] {
             let load = intent(&with(EXPANSION_DROP, "command_args", json!(args)));
-            let plan = load.plan(state, PID, NOW);
+            let plan = load.plan(state, inputs());
             assert_eq!(plan.effects, [], "{args}");
             let output = plan.output.unwrap();
             assert_eq!(output.decision, Some(Decision::Block), "{args}");
@@ -1030,7 +1039,7 @@ mod tests {
         let other = with(EXPANSION_MID_WITH_NOTE, "command_name", json!("review"));
         let ignored = intent(&other);
         assert_eq!(ignored, Intent::Ignore);
-        assert_eq!(ignored.plan(State::default(), PID, NOW), Plan::default());
+        assert_eq!(ignored.plan(State::default(), inputs()), Plan::default());
     }
 
     #[test]

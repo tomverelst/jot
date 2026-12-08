@@ -30,7 +30,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::brief::{Brief, Turn, Waiting, is_expired};
-use crate::hook::{Effect, Lookup, Pending, State};
+use crate::hook::{Effect, Lookup, State};
 
 /// Environment variable that overrides the store root, for tests and trials.
 pub(crate) const ROOT_ENV: &str = "JOT_DIR";
@@ -70,16 +70,11 @@ impl Store {
 
     /// Read what `lookup` asks for about Claude process `pid`, as stored:
     /// expired records included, since the core decides what has expired.
-    pub(crate) fn load(&self, pid: u32, lookup: &Lookup, now: u64) -> Result<State> {
+    pub(crate) fn load(&self, pid: u32, lookup: &Lookup) -> Result<State> {
         let mut state = State::default();
         match lookup {
             Lookup::Nothing => {}
-            Lookup::PendingTurn => {
-                if let Some(turn) = read_json::<Turn>(&self.pending_path(pid))? {
-                    let brief_id = self.fresh_id(pid, now)?;
-                    state.pending = Some(Pending { turn, brief_id });
-                }
-            }
+            Lookup::PendingTurn => state.pending = read_json(&self.pending_path(pid))?,
             Lookup::Waiting => state.waiting = read_json(&self.waiting_path(pid))?,
             Lookup::WaitingBrief => {
                 state.waiting = read_json::<Waiting>(&self.waiting_path(pid))?;
@@ -182,8 +177,8 @@ impl Store {
             .collect())
     }
 
-    /// An id no brief has yet.
-    fn fresh_id(&self, pid: u32, now: u64) -> Result<String> {
+    /// An id no brief has yet, seeded by Claude process `pid` and `now`.
+    pub(crate) fn fresh_id(&self, pid: u32, now: u64) -> Result<String> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.subsec_nanos());
@@ -384,10 +379,7 @@ mod tests {
     #[test]
     fn nothing_to_look_up_touches_nothing() {
         let (dir, store) = store();
-        assert_eq!(
-            store.load(PID, &Lookup::Nothing, NOW).unwrap(),
-            State::default()
-        );
+        assert_eq!(store.load(PID, &Lookup::Nothing).unwrap(), State::default());
         store.apply(PID, &[]).unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
@@ -403,10 +395,10 @@ mod tests {
         );
 
         assert_eq!(
-            store.load(OTHER_PID, &Lookup::WaitingBrief, NOW).unwrap(),
+            store.load(OTHER_PID, &Lookup::WaitingBrief).unwrap(),
             State::default()
         );
-        let state = store.load(PID, &Lookup::WaitingBrief, NOW).unwrap();
+        let state = store.load(PID, &Lookup::WaitingBrief).unwrap();
         assert_eq!(
             state.waiting.map(|waiting| waiting.id),
             Some(brief.id.clone())
@@ -415,7 +407,7 @@ mod tests {
 
         store.apply(PID, &[Effect::ClearWaiting]).unwrap();
         assert_eq!(
-            store.load(PID, &Lookup::WaitingBrief, NOW).unwrap(),
+            store.load(PID, &Lookup::WaitingBrief).unwrap(),
             State::default()
         );
         assert!(
@@ -429,7 +421,7 @@ mod tests {
         let (_dir, store) = store();
         let brief = save(&store, WORKTREE, "text", NOW);
         store.apply(PID, &[set_waiting(&brief, NOW)]).unwrap();
-        let state = store.load(PID, &Lookup::Waiting, NOW).unwrap();
+        let state = store.load(PID, &Lookup::Waiting).unwrap();
         assert_eq!(
             state.waiting.map(|waiting| waiting.id),
             Some(brief.id.clone())
@@ -443,64 +435,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.get(&brief.id, NOW).unwrap(), None);
-        assert_eq!(
-            store.load(PID, &Lookup::Waiting, NOW).unwrap(),
-            State::default()
-        );
+        assert_eq!(store.load(PID, &Lookup::Waiting).unwrap(), State::default());
     }
 
     #[test]
-    fn pending_turn_loads_with_a_free_brief_id_until_finished() {
+    fn pending_turn_loads_for_the_same_pid_until_finished() {
         let (_dir, store) = store();
         assert_eq!(
-            store.load(PID, &Lookup::PendingTurn, NOW).unwrap(),
-            State::default(),
-            "no turn, no id"
+            store.load(PID, &Lookup::PendingTurn).unwrap(),
+            State::default()
         );
         store
             .apply(PID, &[Effect::BeginTurn(turn("prompt-1", NOW))])
             .unwrap();
-        let pending = store
-            .load(PID, &Lookup::PendingTurn, NOW)
-            .unwrap()
-            .pending
-            .unwrap();
-        assert_eq!(pending.turn, turn("prompt-1", NOW));
-        assert!(is_valid_id(&pending.brief_id));
-        assert!(!store.brief_path(&pending.brief_id).unwrap().exists());
+        let state = store.load(PID, &Lookup::PendingTurn).unwrap();
+        assert_eq!(state.pending, Some(turn("prompt-1", NOW)));
         assert_eq!(
-            store.load(OTHER_PID, &Lookup::PendingTurn, NOW).unwrap(),
+            store.load(OTHER_PID, &Lookup::PendingTurn).unwrap(),
             State::default()
         );
 
         store.apply(PID, &[Effect::FinishTurn]).unwrap();
         assert!(!store.pending_path(PID).exists());
         assert_eq!(
-            store.load(PID, &Lookup::PendingTurn, NOW).unwrap(),
+            store.load(PID, &Lookup::PendingTurn).unwrap(),
             State::default()
         );
     }
 
     #[test]
-    fn load_returns_expired_records_for_the_core_to_judge() {
+    fn fresh_id_is_a_valid_id_no_brief_has() {
         let (_dir, store) = store();
-        let brief = save(&store, WORKTREE, "old", NOW);
-        store
-            .apply(
-                PID,
-                &[
-                    set_waiting(&brief, NOW),
-                    Effect::BeginTurn(turn("prompt-1", NOW)),
-                ],
-            )
-            .unwrap();
-        let later = NOW + 48 * HOUR;
-        let by_id = store.load(PID, &Lookup::Brief(brief.id.clone()), later);
-        assert_eq!(by_id.unwrap().brief, Some(brief));
-        let waiting = store.load(PID, &Lookup::WaitingBrief, later).unwrap();
-        assert!(waiting.waiting.is_some());
-        let pending = store.load(PID, &Lookup::PendingTurn, later).unwrap();
-        assert!(pending.pending.is_some());
+        let taken = save(&store, WORKTREE, "text", NOW);
+        let id = store.fresh_id(PID, NOW).unwrap();
+        assert!(is_valid_id(&id));
+        assert_ne!(id, taken.id);
+        assert!(!store.brief_path(&id).unwrap().exists());
     }
 
     #[test]
@@ -510,10 +480,7 @@ mod tests {
             assert!(store.get(id, NOW).is_err(), "{id:?} was accepted");
             assert!(store.remove(id).is_err(), "{id:?} was accepted");
             let lookup = Lookup::Brief(id.to_owned());
-            assert!(
-                store.load(PID, &lookup, NOW).is_err(),
-                "{id:?} was accepted"
-            );
+            assert!(store.load(PID, &lookup).is_err(), "{id:?} was accepted");
         }
     }
 
