@@ -1,20 +1,17 @@
 # jot
 
-Compress a long Claude Code session into a short handoff brief, `/clear`, and
-carry on in a fresh session.
+Compress a long Claude Code session into a short handoff brief, `/clear`, and carry on in a fresh session.
 
-`/jot` asks Claude for a brief of the session: the goal, the current state, the
-next steps and, at higher levels, the decisions, dead ends and paths a fresh
-session needs. `jot` saves it. The next `/clear` in that Claude Code session
-starts the fresh session with the brief already in its context.
+`/jot` asks Claude for a brief of the session: the goal, the current state, the next steps and, at higher levels, the decisions, dead ends and paths a fresh session needs.
+`jot` saves it.
+The next `/clear` in that Claude Code session starts the fresh session with the brief already in its context.
 
 Linux and macOS only.
 
 ## Install
 
-`jot` is a Rust binary plus a Claude Code plugin. The plugin only wires the
-`/jot` skill and the hooks; every hook runs `jot hook`, so the binary must be on
-your `PATH`.
+`jot` is a Rust binary plus a Claude Code plugin.
+The plugin only wires the `/jot` skill and the hooks; every hook runs `jot hook`, so the binary must be on your `PATH`.
 
 ```sh
 cargo install --git https://github.com/tomverelst/jot
@@ -39,12 +36,11 @@ In Claude Code:
 
 A typical round:
 
-1. `/jot` (Claude checks the state of the work and writes the brief; jot
-   reports `saved brief <id>`)
-2. `/clear` (the fresh session starts with the brief; jot reports
-   `loaded brief <id>`)
+1. `/jot` (Claude checks the state of the work and writes the brief; jot reports `saved brief <id>`)
+2. `/clear` (the fresh session starts with the brief; jot reports `loaded brief <id>`)
 
-A brief is loaded once. To load it again, `/jot load <id>` and `/clear`.
+A brief is loaded once.
+To load it again, `/jot load <id>` and `/clear`.
 `/jot drop` and `/jot load` are handled by jot alone, without a model turn.
 
 From a shell:
@@ -57,12 +53,11 @@ From a shell:
 
 ## Where briefs live
 
-Briefs are kept in `~/.claude/jot` for 48 hours, then deleted. A `/clear` only
-loads a brief written in the same running Claude Code. Each brief also records
-the folder it was written in, which `jot ls` lists by. Set `JOT_DIR` to keep
-them somewhere else.
+Briefs are kept in `~/.claude/jot` for 48 hours, then deleted.
+A `/clear` only loads a brief written in the same running Claude Code.
+Each brief also records the folder it was written in, which `jot ls` lists by.
+Set `JOT_DIR` to keep them somewhere else.
 
 ## Development
 
-See [CLAUDE.md](CLAUDE.md) for the checks (`just pre-commit`, `just ci`) and
-[PLAN.md](PLAN.md) for what is planned.
+See [CLAUDE.md](CLAUDE.md) for the checks (`just pre-commit`, `just ci`) and [PLAN.md](PLAN.md) for what is planned.

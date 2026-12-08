@@ -57,7 +57,8 @@ jot/
 
 ```
 
-The plugin is config only (skill and hook wiring). All logic lives in the binary, which must be on `PATH`.
+The plugin is config only (skill and hook wiring).
+All logic lives in the binary, which must be on `PATH`.
 
 ## Install
 
