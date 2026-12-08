@@ -21,7 +21,7 @@ Before pushing, run `just ci`: it runs every check CI runs.
 - Clippy `pedantic` plus restriction lints, all denied (`[workspace.lints]` in Cargo.toml).
   No `unwrap`/`expect`/`panic`/indexing outside tests.
 - An exception is `#[expect(clippy::lint, reason = "...")]` at the site, never `#[allow]` and never a workspace-wide allow.
-- Errors: `anyhow` in the binary.
+- Errors: `anyhow` everywhere, since no caller branches on the error type.
 - The toolchain is pinned in `rust-toolchain.toml`; bump it in its own commit.
 
 ## Docs
