@@ -33,6 +33,10 @@ use crate::store::{Brief, Draft, Store, Turn, worktree_key};
 /// plugin skill arrives as `jot:jot` (checked against Claude Code 2.1.339).
 const COMMAND_NAMES: &[&str] = &["jot:jot", "jot"];
 
+/// Shown when the expansion carries no `prompt_id` to match its `Stop` by.
+const NO_PROMPT_ID: &str = "jot: this Claude Code sends no prompt_id with /jot, so the brief \
+     cannot be told apart from other turns and will not be saved.";
+
 /// A hook payload, by `hook_event_name`. Only the fields `jot` reads.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "hook_event_name")]
@@ -197,20 +201,32 @@ fn on_expansion(expansion: Expansion, env: &Env) -> Result<Option<Value>> {
     let worktree = worktree_key(&expansion.cwd);
     match Request::parse(&expansion.command_args) {
         Request::Write { level, note } => {
-            let turn = Turn {
-                prompt_id: expansion.prompt_id,
-                session_id: expansion.session_id,
-                worktree,
-                level,
-                created: env.now,
-            };
-            env.store.begin_turn(env.pid, &turn)?;
-            Ok(Some(json!({
+            let mut output = json!({
                 "hookSpecificOutput": {
                     "hookEventName": "UserPromptExpansion",
                     "additionalContext": brief_instructions(level, note.as_deref()),
                 }
-            })))
+            });
+            // The prompt id is what ties this turn to its `Stop`; without it
+            // no message can be safely claimed as the brief.
+            match expansion.prompt_id {
+                Some(prompt_id) => {
+                    let turn = Turn {
+                        prompt_id,
+                        session_id: expansion.session_id,
+                        worktree,
+                        level,
+                        created: env.now,
+                    };
+                    env.store.begin_turn(env.pid, &turn)?;
+                }
+                None => {
+                    if let Some(fields) = output.as_object_mut() {
+                        fields.insert("systemMessage".to_owned(), json!(NO_PROMPT_ID));
+                    }
+                }
+            }
+            Ok(Some(output))
         }
         Request::Drop => {
             let reason = match env.store.drop_waiting(env.pid, &worktree, env.now) {
@@ -254,12 +270,9 @@ fn load(id: &str, worktree: &std::path::Path, env: &Env) -> Result<Option<Brief>
 }
 
 fn on_stop(stop: Stop, env: &Env) -> Result<Option<Value>> {
-    let Some(turn) = env.store.finish_turn(
-        env.pid,
-        stop.prompt_id.as_deref(),
-        &stop.session_id,
-        env.now,
-    )?
+    let Some(turn) = env
+        .store
+        .finish_turn(env.pid, stop.prompt_id.as_deref(), env.now)?
     else {
         return Ok(None);
     };
@@ -427,12 +440,57 @@ mod tests {
             output["hookSpecificOutput"]["hookEventName"],
             "UserPromptExpansion"
         );
-        assert_eq!(
-            context,
-            brief_instructions(Level::Mid, Some("keep the exact error"))
+        assert!(
+            context.starts_with("jot: write a `mid` brief."),
+            "{context}"
         );
-        assert!(context.contains(&Level::Mid.word_limit().to_string()));
+        assert!(context.contains("under 500 words"), "{context}");
+        assert!(
+            context.contains("\n\nkeep the exact error\n\n"),
+            "the note is passed verbatim on its own: {context}"
+        );
+        assert!(context.contains("never trim it"), "{context}");
+        assert!(
+            context.ends_with("so it must hold only the brief."),
+            "{context}"
+        );
         assert!(output.get("decision").is_none());
+        assert!(output.get("systemMessage").is_none());
+    }
+
+    #[test]
+    fn jot_without_a_note_asks_for_no_kept_section() {
+        let (_dir, env) = env();
+        let light = with(EXPANSION_MID_WITH_NOTE, "command_args", json!("light"));
+        let output = fire(&light, &env).unwrap();
+        let context = output["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            context.starts_with("jot: write a `light` brief."),
+            "{context}"
+        );
+        assert!(context.contains("under 200 words"), "{context}");
+        assert!(
+            context.contains("leave out \"Kept on request\""),
+            "{context}"
+        );
+    }
+
+    #[test]
+    fn jot_without_a_prompt_id_warns_and_never_saves() {
+        let (_dir, env) = env();
+        let mut expansion: Value = serde_json::from_str(EXPANSION_MID_WITH_NOTE).unwrap();
+        expansion.as_object_mut().unwrap().remove("prompt_id");
+        let output = fire(&expansion.to_string(), &env).unwrap();
+        assert_eq!(output["systemMessage"], NO_PROMPT_ID);
+        assert!(output["hookSpecificOutput"]["additionalContext"].is_string());
+
+        let mut stop: Value = serde_json::from_str(STOP).unwrap();
+        stop.as_object_mut().unwrap().remove("prompt_id");
+        assert_eq!(fire(&stop.to_string(), &env), None);
+        assert_eq!(fire(STOP, &env), None);
+        assert_eq!(env.store.list(&worktree(), NOW).unwrap(), []);
     }
 
     #[test]

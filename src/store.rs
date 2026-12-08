@@ -76,7 +76,7 @@ pub struct Draft {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Turn {
     /// The prompt the turn answers; the `Stop` payload carries the same id.
-    pub prompt_id: Option<String>,
+    pub prompt_id: String,
     /// The session the turn runs in.
     pub session_id: String,
     /// The folder the session runs in.
@@ -124,25 +124,17 @@ impl Store {
     }
 
     /// End the `/jot` turn in flight in `pid`, if any, and return it when the
-    /// stopping turn is that one: same prompt id (or session id, when the
-    /// payload carries no prompt id), and not expired. Any other turn stopping
-    /// means the `/jot` turn was interrupted, so the record goes either way.
-    pub fn finish_turn(
-        &self,
-        pid: u32,
-        prompt_id: Option<&str>,
-        session_id: &str,
-        now: u64,
-    ) -> Result<Option<Turn>> {
+    /// stopping turn is that one (same prompt id) and it has not expired. Any
+    /// other turn stopping means the `/jot` turn was interrupted, so the record
+    /// goes either way and can never claim a later turn's message. A `Stop`
+    /// without a prompt id matches nothing.
+    pub fn finish_turn(&self, pid: u32, prompt_id: Option<&str>, now: u64) -> Result<Option<Turn>> {
         let path = self.pending_path(pid);
         let Some(turn) = read_json::<Turn>(&path)? else {
             return Ok(None);
         };
         remove(&path)?;
-        let same_turn = match (turn.prompt_id.as_deref(), prompt_id) {
-            (Some(begun), Some(stopped)) => begun == stopped,
-            _ => turn.session_id == session_id,
-        };
+        let same_turn = prompt_id == Some(turn.prompt_id.as_str());
         Ok((same_turn && !expired(turn.created, now)).then_some(turn))
     }
 
@@ -414,9 +406,9 @@ mod tests {
         }
     }
 
-    fn turn(prompt_id: Option<&str>) -> Turn {
+    fn turn(prompt_id: &str) -> Turn {
         Turn {
-            prompt_id: prompt_id.map(str::to_owned),
+            prompt_id: prompt_id.to_owned(),
             session_id: "session-a".to_owned(),
             worktree: PathBuf::from("/work/a"),
             level: Level::Light,
@@ -498,45 +490,52 @@ mod tests {
     }
 
     #[test]
-    fn finish_turn_returns_the_turn_only_for_the_same_prompt() {
+    fn finish_turn_returns_the_turn_for_the_same_prompt_once() {
         let (_dir, store) = store();
-        store.begin_turn(PID, &turn(Some("prompt-1"))).unwrap();
+        store.begin_turn(PID, &turn("prompt-1")).unwrap();
         assert_eq!(
-            store
-                .finish_turn(PID, Some("prompt-2"), "session-a", NOW)
-                .unwrap(),
+            store.finish_turn(PID, Some("prompt-1"), NOW).unwrap(),
+            Some(turn("prompt-1"))
+        );
+        assert_eq!(store.finish_turn(PID, Some("prompt-1"), NOW).unwrap(), None);
+    }
+
+    #[test]
+    fn stale_pending_turn_never_claims_a_later_turn() {
+        let (_dir, store) = store();
+        store.begin_turn(PID, &turn("interrupted-jot")).unwrap();
+        assert_eq!(
+            store.finish_turn(PID, Some("ordinary-turn"), NOW).unwrap(),
             None
         );
-        assert_eq!(
-            store
-                .finish_turn(PID, Some("prompt-1"), "session-a", NOW)
-                .unwrap(),
-            None,
-            "a different turn stopping ends the pending one"
-        );
-
-        store.begin_turn(PID, &turn(Some("prompt-1"))).unwrap();
-        assert_eq!(
-            store
-                .finish_turn(PID, Some("prompt-1"), "session-a", NOW)
-                .unwrap(),
-            Some(turn(Some("prompt-1")))
+        assert!(
+            !store.pending_path(PID).exists(),
+            "the first later Stop clears the stale record"
         );
         assert_eq!(
             store
-                .finish_turn(PID, Some("prompt-1"), "session-a", NOW)
+                .finish_turn(PID, Some("interrupted-jot"), NOW)
                 .unwrap(),
             None
         );
     }
 
     #[test]
-    fn finish_turn_falls_back_to_the_session_without_a_prompt_id() {
+    fn stop_without_a_prompt_id_matches_no_turn() {
         let (_dir, store) = store();
-        store.begin_turn(PID, &turn(None)).unwrap();
+        store.begin_turn(PID, &turn("prompt-1")).unwrap();
+        assert_eq!(store.finish_turn(PID, None, NOW).unwrap(), None);
+    }
+
+    #[test]
+    fn expired_pending_turn_is_not_returned() {
+        let (_dir, store) = store();
+        store.begin_turn(PID, &turn("prompt-1")).unwrap();
         assert_eq!(
-            store.finish_turn(PID, None, "session-a", NOW).unwrap(),
-            Some(turn(None))
+            store
+                .finish_turn(PID, Some("prompt-1"), NOW + 48 * HOUR)
+                .unwrap(),
+            None
         );
     }
 
@@ -559,8 +558,22 @@ mod tests {
         store
             .set_waiting(PID, Path::new("/work/a"), &old, NOW)
             .unwrap();
-        store.begin_turn(OTHER_PID, &turn(None)).unwrap();
+        let fresh_waiting_pid = PID + 1;
+        store
+            .set_waiting(
+                fresh_waiting_pid,
+                Path::new("/work/a"),
+                &fresh,
+                NOW + 47 * HOUR,
+            )
+            .unwrap();
+        store.begin_turn(OTHER_PID, &turn("interrupted")).unwrap();
+        let mut fresh_turn = turn("in-flight");
+        fresh_turn.created = NOW + 47 * HOUR;
+        let fresh_turn_pid = OTHER_PID + 1;
+        store.begin_turn(fresh_turn_pid, &fresh_turn).unwrap();
         fs::write(dir.path().join("briefs/garbage.json"), "{not json").unwrap();
+        fs::write(dir.path().join("pending/9.json"), "{not json").unwrap();
 
         store.prune(NOW + 48 * HOUR).unwrap();
 
@@ -569,6 +582,15 @@ mod tests {
         assert!(!store.waiting_path(PID).exists());
         assert!(!store.pending_path(OTHER_PID).exists());
         assert!(!dir.path().join("briefs/garbage.json").exists());
+        assert!(!dir.path().join("pending/9.json").exists());
+        assert!(
+            store.waiting_path(fresh_waiting_pid).exists(),
+            "a fresh waiting pointer stays"
+        );
+        assert!(
+            store.pending_path(fresh_turn_pid).exists(),
+            "a fresh pending turn stays"
+        );
     }
 
     #[test]
