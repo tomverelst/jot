@@ -1,0 +1,31 @@
+# cargo-deny: advisories, licenses, bans and sources. Run with `just deny`.
+
+[graph]
+all-features = true
+
+[licenses]
+confidence-threshold = 0.8
+# Exhaustive: any license not listed is rejected. Only licenses the graph uses
+# are listed (cargo-deny warns on unused ones); add one with the crate that
+# brings it.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# The workspace's own path dependencies have no version.
+allow-wildcard-paths = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
