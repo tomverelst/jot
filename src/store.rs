@@ -78,8 +78,16 @@ impl Store {
             Lookup::Waiting => state.waiting = read_json(&self.waiting_path(pid))?,
             Lookup::WaitingBrief => {
                 state.waiting = read_json::<Waiting>(&self.waiting_path(pid))?;
+                // An unreadable brief is the core's to answer, so the
+                // pointer still goes and the next `/clear` is a normal one.
                 if let Some(waiting) = &state.waiting {
-                    state.brief = read_json(&self.brief_path(&waiting.id)?)?;
+                    match self
+                        .brief_path(&waiting.id)
+                        .and_then(|path| read_json(&path))
+                    {
+                        Ok(brief) => state.brief = brief,
+                        Err(err) => state.unreadable_brief = Some(format!("{err:#}")),
+                    }
                 }
             }
             Lookup::Brief(id) => state.brief = read_json(&self.brief_path(id)?)?,
@@ -414,6 +422,19 @@ mod tests {
             store.get(&brief.id, NOW).unwrap().is_some(),
             "the brief stays for `jot ls`"
         );
+    }
+
+    #[test]
+    fn unreadable_waiting_brief_is_state_not_an_error() {
+        let (_dir, store) = store();
+        let brief = save(&store, WORKTREE, "text", NOW);
+        store.apply(PID, &[set_waiting(&brief, NOW)]).unwrap();
+        fs::write(store.brief_path(&brief.id).unwrap(), "{not json").unwrap();
+        let state = store.load(PID, &Lookup::WaitingBrief).unwrap();
+        assert!(state.waiting.is_some());
+        assert_eq!(state.brief, None);
+        let why = state.unreadable_brief.unwrap();
+        assert!(why.starts_with("parsing "), "{why}");
     }
 
     #[test]

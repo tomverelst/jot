@@ -221,6 +221,8 @@ pub(crate) struct State {
     pub waiting: Option<Waiting>,
     /// The brief looked up: by id, or the one `waiting` names.
     pub brief: Option<Brief>,
+    /// Why the brief `waiting` names could not be read, if it could not.
+    pub unreadable_brief: Option<String>,
 }
 
 /// What a hook run brings besides the event and the store's state, like the
@@ -560,6 +562,12 @@ fn load_after_clear(state: State, now: u64) -> Plan {
     {
         return Plan::default();
     }
+    if let Some(err) = state.unreadable_brief {
+        return Plan {
+            effects: vec![Effect::ClearWaiting],
+            output: Some(Output::message(format!("jot: {err}"))),
+        };
+    }
     let output = state
         .brief
         .filter(|brief| !is_expired(brief.created, now))
@@ -640,6 +648,8 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
     const BRIEF_ID: &str = "abc123";
     const OLDER_BRIEF_ID: &str = "old123";
+    /// Why a brief file could not be read.
+    const UNREADABLE: &str = "parsing /store/briefs/abc123.json: EOF while parsing";
 
     fn intent(payload: &str) -> Intent {
         Intent::from_event(Event::parse(payload).unwrap())
@@ -904,6 +914,21 @@ mod tests {
         assert_eq!(
             intent(SESSION_START_CLEAR).plan(expired, inputs()),
             Plan::default()
+        );
+    }
+
+    #[test]
+    fn clear_whose_brief_is_unreadable_clears_the_pointer_and_says_why() {
+        let state = State {
+            waiting: Some(waiting(BRIEF_ID)),
+            unreadable_brief: Some(UNREADABLE.to_owned()),
+            ..State::default()
+        };
+        let plan = intent(SESSION_START_CLEAR).plan(state, inputs());
+        assert_eq!(plan.effects, [Effect::ClearWaiting]);
+        assert_eq!(
+            plan.output,
+            Some(Output::message(format!("jot: {UNREADABLE}")))
         );
     }
 
