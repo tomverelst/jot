@@ -1,0 +1,12 @@
+{
+  "name": "jot",
+  "version": "0.1.0",
+  "description": "Write a handoff brief with /jot; the next /clear starts a fresh session from it. Needs the `jot` binary on PATH.",
+  "author": {
+    "name": "Tom Verelst"
+  },
+  "homepage": "https://github.com/tomverelst/jot",
+  "repository": "https://github.com/tomverelst/jot",
+  "license": "Apache-2.0",
+  "keywords": ["handoff", "context", "clear", "session"]
+}
