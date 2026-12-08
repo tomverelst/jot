@@ -57,10 +57,10 @@ From a shell:
 
 ## Where briefs live
 
-Briefs are kept in `~/.claude/jot` for 48 hours, then deleted. Each is tied to
-the folder the session ran in and to the Claude Code process that wrote it, so
-a `/clear` only loads a brief written in the same running Claude Code and folder. Set
-`JOT_DIR` to keep them somewhere else.
+Briefs are kept in `~/.claude/jot` for 48 hours, then deleted. A `/clear` only
+loads a brief written in the same running Claude Code. Each brief also records
+the folder it was written in, which `jot ls` lists by. Set `JOT_DIR` to keep
+them somewhere else.
 
 ## Development
 

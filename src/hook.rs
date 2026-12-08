@@ -82,8 +82,6 @@ pub struct Stop {
 /// `SessionStart` payload.
 #[derive(Debug, Deserialize)]
 pub struct SessionStart {
-    /// The folder the session runs in.
-    pub cwd: PathBuf,
     /// `startup`, `resume`, `clear`, `compact` or `fork`.
     pub source: String,
 }
@@ -198,7 +196,6 @@ fn on_expansion(expansion: Expansion, env: &Env) -> Result<Option<Value>> {
         return Ok(None);
     }
     env.store.prune(env.now)?;
-    let worktree = worktree_key(&expansion.cwd);
     match Request::parse(&expansion.command_args) {
         Request::Write { level, note } => {
             let mut output = json!({
@@ -214,7 +211,7 @@ fn on_expansion(expansion: Expansion, env: &Env) -> Result<Option<Value>> {
                     let turn = Turn {
                         prompt_id,
                         session_id: expansion.session_id,
-                        worktree,
+                        worktree: worktree_key(&expansion.cwd),
                         level,
                         created: env.now,
                     };
@@ -229,7 +226,7 @@ fn on_expansion(expansion: Expansion, env: &Env) -> Result<Option<Value>> {
             Ok(Some(output))
         }
         Request::Drop => {
-            let reason = match env.store.drop_waiting(env.pid, &worktree, env.now) {
+            let reason = match env.store.drop_waiting(env.pid, env.now) {
                 Ok(Some(id)) => {
                     format!("jot: dropped brief {id}; the next /clear is a normal clear.")
                 }
@@ -241,7 +238,7 @@ fn on_expansion(expansion: Expansion, env: &Env) -> Result<Option<Value>> {
             Ok(Some(block(&reason)))
         }
         Request::Load(id) => {
-            let reason = match load(&id, &worktree, env) {
+            let reason = match load(&id, env) {
                 Ok(Some(brief)) => format!(
                     "jot: brief {} ({}, written {} ago) is waiting; /clear to continue from it.",
                     brief.id,
@@ -261,11 +258,11 @@ fn on_expansion(expansion: Expansion, env: &Env) -> Result<Option<Value>> {
     }
 }
 
-fn load(id: &str, worktree: &std::path::Path, env: &Env) -> Result<Option<Brief>> {
+fn load(id: &str, env: &Env) -> Result<Option<Brief>> {
     let Some(brief) = env.store.get(id, env.now)? else {
         return Ok(None);
     };
-    env.store.set_waiting(env.pid, worktree, &brief, env.now)?;
+    env.store.set_waiting(env.pid, &brief, env.now)?;
     Ok(Some(brief))
 }
 
@@ -291,8 +288,7 @@ fn on_stop(stop: Stop, env: &Env) -> Result<Option<Value>> {
         text: text.to_owned(),
     };
     let brief = env.store.save(draft, env.now)?;
-    env.store
-        .set_waiting(env.pid, &brief.worktree, &brief, env.now)?;
+    env.store.set_waiting(env.pid, &brief, env.now)?;
     Ok(Some(json!({
         "systemMessage": format!(
             "jot: saved brief {}. /clear to continue from it in a fresh session, or /jot drop to discard it.",
@@ -306,15 +302,15 @@ fn on_session_start(start: &SessionStart, env: &Env) -> Result<Option<Value>> {
         return Ok(None);
     }
     env.store.prune(env.now)?;
-    let worktree = worktree_key(&start.cwd);
-    let Some(brief) = env.store.take_waiting(env.pid, &worktree, env.now)? else {
+    let Some(brief) = env.store.take_waiting(env.pid, env.now)? else {
         return Ok(None);
     };
     let context = format!(
-        "This session continues work from an earlier session in this folder, which the user \
-         cleared. Its handoff brief follows (jot brief {id}, {level}, written {age} ago). Take it \
+        "This session continues work from the session the user just cleared, which ran in \
+         {folder}. Its handoff brief follows (jot brief {id}, {level}, written {age} ago). Take it \
          as your starting point: check the state it describes before you rely on it, then carry \
          on from its next steps.\n\n{text}",
+        folder = brief.worktree.display(),
         id = brief.id,
         level = brief.level,
         age = age(brief.created, env.now),
@@ -566,6 +562,36 @@ mod tests {
                 .contains("nothing was saved")
         );
         assert_eq!(env.store.list(&worktree(), NOW).unwrap(), []);
+    }
+
+    #[test]
+    fn clear_loads_the_brief_even_after_the_folder_changed() {
+        let (_dir, env) = env();
+        fire(EXPANSION_MID_WITH_NOTE, &env);
+        fire(STOP, &env);
+        let elsewhere = with(SESSION_START_CLEAR, "cwd", json!("/home/user/project/sub"));
+        let loaded = fire(&elsewhere, &env).unwrap();
+        let context = loaded["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            context.contains(&format!("ran in {}.", worktree().display())),
+            "the brief's own folder is named: {context}"
+        );
+        assert!(context.ends_with("BRIEF mid keep the exact error"));
+    }
+
+    #[test]
+    fn clear_in_another_claude_process_loads_nothing() {
+        let (_dir, env) = env();
+        fire(EXPANSION_MID_WITH_NOTE, &env);
+        fire(STOP, &env);
+        let other = Env {
+            store: env.store.clone(),
+            pid: PID + 1,
+            now: NOW,
+        };
+        assert_eq!(fire(SESSION_START_CLEAR, &other), None);
     }
 
     #[test]

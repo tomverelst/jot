@@ -231,7 +231,7 @@ mod tests {
             format!("  {}   <1m  light     Fix the parser\n", brief.id)
         );
 
-        store.set_waiting(7, worktree, &brief, now).unwrap();
+        store.set_waiting(7, &brief, now).unwrap();
         let mut out = Vec::new();
         ls(&store, worktree, now, &mut out).unwrap();
         let listing = String::from_utf8(out).unwrap();

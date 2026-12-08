@@ -1,4 +1,4 @@
-//! Brief storage, keyed by worktree and Claude pid, with a 48h expiry.
+//! Brief storage: briefs listed by worktree, waiting per Claude pid, 48h expiry.
 //!
 //! Layout under the root (`~/.claude/jot` unless `JOT_DIR` says otherwise):
 //!
@@ -91,7 +91,6 @@ pub struct Turn {
 #[derive(Debug, Serialize, Deserialize)]
 struct Waiting {
     id: String,
-    worktree: PathBuf,
     created: u64,
 }
 
@@ -155,30 +154,30 @@ impl Store {
     }
 
     /// Make `brief` the one the next `/clear` in Claude process `pid` loads.
-    /// `worktree` is the folder that process runs in.
-    pub fn set_waiting(&self, pid: u32, worktree: &Path, brief: &Brief, now: u64) -> Result<()> {
+    /// Only the pid decides: the session's folder may change between `/jot`
+    /// and `/clear`, and the pid already names the session.
+    pub fn set_waiting(&self, pid: u32, brief: &Brief, now: u64) -> Result<()> {
         let waiting = Waiting {
             id: brief.id.clone(),
-            worktree: worktree.to_owned(),
             created: now,
         };
         write_json(&self.waiting_path(pid), &waiting)
     }
 
-    /// The brief waiting for `pid` in `worktree`, if any; removes the pointer,
-    /// so one `/clear` loads it once. The brief itself stays for `jot ls`.
-    pub fn take_waiting(&self, pid: u32, worktree: &Path, now: u64) -> Result<Option<Brief>> {
-        let Some(waiting) = self.waiting(pid, worktree, now)? else {
+    /// The brief waiting for `pid`, if any; removes the pointer, so one
+    /// `/clear` loads it once. The brief itself stays for `jot ls`.
+    pub fn take_waiting(&self, pid: u32, now: u64) -> Result<Option<Brief>> {
+        let Some(waiting) = self.waiting(pid, now)? else {
             return Ok(None);
         };
         remove(&self.waiting_path(pid))?;
         self.get(&waiting.id, now)
     }
 
-    /// Discard the brief waiting for `pid` in `worktree`: the pointer and the
-    /// brief. Returns the id of the brief it pointed at, if there was one.
-    pub fn drop_waiting(&self, pid: u32, worktree: &Path, now: u64) -> Result<Option<String>> {
-        let Some(waiting) = self.waiting(pid, worktree, now)? else {
+    /// Discard the brief waiting for `pid`: the pointer and the brief.
+    /// Returns the id of the brief it pointed at, if there was one.
+    pub fn drop_waiting(&self, pid: u32, now: u64) -> Result<Option<String>> {
+        let Some(waiting) = self.waiting(pid, now)? else {
             return Ok(None);
         };
         remove(&self.waiting_path(pid))?;
@@ -246,9 +245,9 @@ impl Store {
         Ok(())
     }
 
-    fn waiting(&self, pid: u32, worktree: &Path, now: u64) -> Result<Option<Waiting>> {
+    fn waiting(&self, pid: u32, now: u64) -> Result<Option<Waiting>> {
         Ok(read_json::<Waiting>(&self.waiting_path(pid))?
-            .filter(|waiting| waiting.worktree == worktree && !expired(waiting.created, now)))
+            .filter(|waiting| !expired(waiting.created, now)))
     }
 
     /// Every readable entry in a subdirectory; unreadable ones are skipped,
@@ -449,26 +448,18 @@ mod tests {
     }
 
     #[test]
-    fn waiting_brief_is_taken_once_by_the_same_pid_and_worktree() {
+    fn waiting_brief_is_taken_once_by_the_same_pid() {
         let (_dir, store) = store();
-        let worktree = Path::new("/work/a");
         let brief = store.save(draft("/work/a", "text"), NOW).unwrap();
-        store.set_waiting(PID, worktree, &brief, NOW).unwrap();
+        store.set_waiting(PID, &brief, NOW).unwrap();
         assert_eq!(
             store.waiting_ids(NOW).unwrap(),
             HashSet::from([brief.id.clone()])
         );
 
-        assert_eq!(store.take_waiting(OTHER_PID, worktree, NOW).unwrap(), None);
-        assert_eq!(
-            store.take_waiting(PID, Path::new("/work/b"), NOW).unwrap(),
-            None
-        );
-        assert_eq!(
-            store.take_waiting(PID, worktree, NOW).unwrap(),
-            Some(brief.clone())
-        );
-        assert_eq!(store.take_waiting(PID, worktree, NOW).unwrap(), None);
+        assert_eq!(store.take_waiting(OTHER_PID, NOW).unwrap(), None);
+        assert_eq!(store.take_waiting(PID, NOW).unwrap(), Some(brief.clone()));
+        assert_eq!(store.take_waiting(PID, NOW).unwrap(), None);
         assert!(
             store.get(&brief.id, NOW).unwrap().is_some(),
             "the brief stays for `jot ls`"
@@ -478,15 +469,14 @@ mod tests {
     #[test]
     fn dropping_the_waiting_brief_deletes_it() {
         let (_dir, store) = store();
-        let worktree = Path::new("/work/a");
         let brief = store.save(draft("/work/a", "text"), NOW).unwrap();
-        store.set_waiting(PID, worktree, &brief, NOW).unwrap();
+        store.set_waiting(PID, &brief, NOW).unwrap();
         assert_eq!(
-            store.drop_waiting(PID, worktree, NOW).unwrap(),
+            store.drop_waiting(PID, NOW).unwrap(),
             Some(brief.id.clone())
         );
         assert_eq!(store.get(&brief.id, NOW).unwrap(), None);
-        assert_eq!(store.drop_waiting(PID, worktree, NOW).unwrap(), None);
+        assert_eq!(store.drop_waiting(PID, NOW).unwrap(), None);
     }
 
     #[test]
@@ -555,17 +545,10 @@ mod tests {
         let fresh = store
             .save(draft("/work/a", "fresh"), NOW + 47 * HOUR)
             .unwrap();
-        store
-            .set_waiting(PID, Path::new("/work/a"), &old, NOW)
-            .unwrap();
+        store.set_waiting(PID, &old, NOW).unwrap();
         let fresh_waiting_pid = PID + 1;
         store
-            .set_waiting(
-                fresh_waiting_pid,
-                Path::new("/work/a"),
-                &fresh,
-                NOW + 47 * HOUR,
-            )
+            .set_waiting(fresh_waiting_pid, &fresh, NOW + 47 * HOUR)
             .unwrap();
         store.begin_turn(OTHER_PID, &turn("interrupted")).unwrap();
         let mut fresh_turn = turn("in-flight");
