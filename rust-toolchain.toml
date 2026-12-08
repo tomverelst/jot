@@ -1,0 +1,8 @@
+# The development toolchain, pinned so a new clippy release cannot fail a build
+# that passed yesterday: pedantic grows every release. Bump it in its own
+# commit and fix what the new lints find. The MSRV is `rust-version` in
+# Cargo.toml, checked by `just msrv`.
+[toolchain]
+channel = "1.100"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

@@ -1,0 +1,7 @@
+# Tests may unwrap, expect, panic and index: a panic there is a test failure,
+# which is what the test wants. Non-test code may not (see `[workspace.lints]`).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+# No `msrv` here: clippy reads `rust-version` from Cargo.toml.
