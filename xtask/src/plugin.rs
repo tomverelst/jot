@@ -10,12 +10,17 @@
 //!   only events Claude Code knows, and only `command` handlers.
 //! - Every `skills/<name>/SKILL.md` has frontmatter with `name: <name>` and a
 //!   `description`.
+//!
+//! Then `claude plugin validate --strict`, when the Claude Code CLI is on PATH.
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
+
+use crate::cargo::{on_path, run};
 
 /// The events `jot hook` handles; each must be wired.
 const REQUIRED_EVENTS: &[&str] = &["UserPromptExpansion", "Stop", "SessionStart"];
@@ -58,6 +63,22 @@ const KNOWN_EVENTS: &[&str] = &[
 
 /// The command every hook runs.
 const HOOK_COMMAND: &str = "jot hook";
+
+/// `claude plugin validate --strict` over the marketplace and the plugin, when
+/// the Claude Code CLI is installed. CI has no `claude`, so there a skip is
+/// not a failure: the structural [`check`] above is what CI enforces.
+pub fn claude_validate(root: &Path) -> Result<()> {
+    if !on_path("claude") {
+        println!("⊘ claude not installed, skipping `claude plugin validate --strict`.");
+        return Ok(());
+    }
+    for target in [".", "./plugin"] {
+        run(Command::new("claude")
+            .current_dir(root)
+            .args(["plugin", "validate", target, "--strict"]))?;
+    }
+    Ok(())
+}
 
 pub fn check(root: &Path) -> Result<Vec<String>> {
     let mut problems = Vec::new();

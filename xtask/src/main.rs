@@ -53,7 +53,10 @@ fn run(check: &Xtask, root: &Path) -> Result<()> {
         Xtask::Doc => cargo::doc(root),
         Xtask::Msrv => cargo::msrv(root),
         Xtask::Deny => cargo::deny(root),
-        Xtask::PluginCheck => report("plugin manifests", plugin::check(root)),
+        Xtask::PluginCheck => {
+            report("plugin manifests", plugin::check(root))?;
+            plugin::claude_validate(root)
+        }
         Xtask::CiJobParity => report("CI job parity", ci_parity::check(root)),
         Xtask::WorkflowLint => {
             report("workflow lint", workflow_lint::check(root))?;
