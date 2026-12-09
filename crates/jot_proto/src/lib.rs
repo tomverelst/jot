@@ -1,0 +1,28 @@
+//! Every decision `jot` makes, sans-io.
+//!
+//! This crate holds the briefs and their levels, ids and expiry; the `/jot`
+//! request and the instructions the model gets; and, for each hook event
+//! and CLI command, the plan of what to change and what to print. It never
+//! touches files, the environment, processes, the network, the clock or
+//! the terminal: the caller passes in what it read and the time, and applies
+//! the [`Effect`]s it gets back. `clippy.toml` in this crate's folder makes
+//! any such call a lint error.
+//!
+//! A hook run, from the caller's side: read every record in the store into
+//! [`Records`] (everything expires within two days, so there are few), call
+//! [`Intent::plan`] with the pid, the time and some entropy in [`Inputs`],
+//! apply the plan's [`Effect`]s in order and print its output. On an error
+//! reading or applying, print what [`Intent::failure`] returns. The `jot ls`,
+//! `jot show` and `jot drop` commands in [`command`] take the records too.
+
+mod brief;
+pub mod command;
+mod hook;
+mod level;
+mod record;
+mod request;
+
+pub use crate::brief::{Age, Brief, BriefId, InvalidId, Turn, Waiting};
+pub use crate::hook::{Inputs, Intent, Plan};
+pub use crate::level::{Level, NotALevel};
+pub use crate::record::{Effect, Key, Kind, Record, Records, Stored};

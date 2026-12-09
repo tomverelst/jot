@@ -1,13 +1,23 @@
-//! The `jot` binary: parses the command line, runs the [`Jot`] operation it
-//! names, and prints the result.
+//! The `jot` binary, and the composition root: it builds the store, the clock
+//! and the Claude Code pid from the process environment, wires them into a
+//! [`Jot`], runs the operation the command line names, and prints the result.
 
 mod cli;
 
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use jot::Jot;
+use jot::{Clock, Jot};
+use jot_store::Store;
+
+/// Environment variable that overrides the store root, for tests and trials.
+const ROOT_ENV: &str = "JOT_DIR";
+
+/// Environment variable Claude Code sets for its hooks to the pid of the
+/// Claude Code process.
+const CLAUDE_PID_ENV: &str = "CLAUDE_PID";
 
 /// Compress a long Claude Code session into a short handoff brief.
 #[derive(Debug, Parser)]
@@ -59,17 +69,17 @@ fn main() -> Result<()> {
     let mut out = io::stdout().lock();
     match Cli::parse().command {
         Command::Hook => {
-            if let Some(output) = jot::run_hook(io::stdin().lock(), Jot::from_env) {
+            if let Some(output) = jot::run_hook(io::stdin().lock(), claude_pid(), build) {
                 writeln!(out, "{output}")?;
             }
         }
         Command::Ls => {
             let cwd = std::env::current_dir().context("reading the current folder")?;
-            cli::write_listing(&mut out, &Jot::from_env()?.list(&cwd)?)?;
+            cli::write_listing(&mut out, &build()?.list(&cwd)?)?;
         }
-        Command::Show { id } => writeln!(out, "{}", Jot::from_env()?.show(&id)?.text)?,
+        Command::Show { id } => writeln!(out, "{}", build()?.show(&id)?.text)?,
         Command::Drop { id } => {
-            Jot::from_env()?.discard(&id)?;
+            build()?.discard(&id)?;
             writeln!(out, "Dropped brief {id}.")?;
         }
         stub @ (Command::Meter | Command::Install | Command::Uninstall) => {
@@ -77,6 +87,32 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `jot` over the store the environment names and the system clock.
+fn build() -> Result<Jot> {
+    Ok(Jot::new(Store::new(store_root()?), Clock::System))
+}
+
+/// `$JOT_DIR` if set, else `~/.claude/jot`.
+fn store_root() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os(ROOT_ENV).filter(|dir| !dir.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .context("HOME is not set, so the brief store has no place")?;
+    Ok(Path::new(&home).join(".claude").join("jot"))
+}
+
+/// The Claude Code process this hook runs for: `$CLAUDE_PID`, which Claude
+/// Code sets for its hooks, falling back to the parent process: the hook's
+/// shell execs `jot hook`, so that is Claude Code too.
+fn claude_pid() -> u32 {
+    std::env::var(CLAUDE_PID_ENV)
+        .ok()
+        .and_then(|pid| pid.trim().parse().ok())
+        .unwrap_or_else(std::os::unix::process::parent_id)
 }
 
 #[cfg(test)]

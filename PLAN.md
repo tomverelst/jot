@@ -31,41 +31,51 @@ CLI:
 
 ```
 jot/
-├── Cargo.toml
-├── src/
-│   ├── main.rs          # binary: clap, calls `Jot`, prints the result
-│   ├── cli.rs           # binary: the `jot ls` table
-│   ├── lib.rs           # library crate `jot`
-│   ├── jot.rs           # `Jot`: wires store, hook core and clock
-│   ├── hook.rs          # sans-io core: event + state + time -> plan
-│   ├── store.rs         # edge: ~/.claude/jot, keyed by worktree + claude pid
-│   ├── brief.rs         # brief, turn, waiting, listing; summary, age, expiry
+├── Cargo.toml               # workspace, and the `jot` package
+├── src/                     # `jot`: the driver and the binary
+│   ├── main.rs              # composition root: store, clock and pid from the environment; one command; print
+│   ├── jot.rs               # `Jot`, the driver: read every record, plan, apply, return the output
 │   ├── clock.rs
-│   ├── level.rs
-│   ├── meter.rs
-│   └── recall.rs        # transcript -> searchable text copy
+│   ├── cli.rs               # the `jot ls` table
+│   └── lib.rs
 ├── tests/
-│   ├── core_loop.rs     # the binary's stdin/stdout contract
-│   ├── jot.rs           # the loop through the library
-│   └── fixtures/        # captured hook payloads (JSON)
+│   ├── core_loop.rs         # the binary's stdin/stdout contract
+│   └── jot.rs               # the loop through the driver, over a temporary store
+├── crates/
+│   ├── jot_claude_hooks/    # Claude Code's hook payloads and replies as serde types; knows nothing of jot
+│   │   └── tests/fixtures/  # captured hook payloads (JSON)
+│   ├── jot_proto/           # sans-io: every decision, from event or command to a plan of effects
+│   └── jot_store/           # the file adapter: records under ~/.claude/jot, by kind and id
 ├── .claude-plugin/
-│   └── marketplace.json # points at ./plugin
+│   └── marketplace.json     # points at ./plugin
 ├── plugin/
 │   ├── .claude-plugin/
 │   │   └── plugin.json
 │   ├── skills/
 │   │   └── jot/SKILL.md
 │   └── hooks/
-│       └── hooks.json   # each event runs `jot hook`
+│       └── hooks.json       # each event runs `jot hook`
 ├── README.md
 ├── LICENSE
 ├── xtask/
 └── Justfile
-
 ```
 
+Dependencies point one way: `jot` uses all three crates, `jot_store` uses `jot_proto` for the record types, and `jot_proto` uses `jot_claude_hooks`.
+Planned: `jot_claude_transcript`, the transcript as typed values, for the v0.2 meter and recall.
+
 The plugin is config only (skill and hook wiring).
-All logic lives in the `jot` crate; the binary must be on `PATH`.
+All logic lives in the Rust crates; the `jot` binary must be on `PATH`.
+
+### Sans-io
+
+`jot_proto` and `jot_claude_hooks` do no I/O: no files, environment, processes, network, clock or terminal.
+`jot_proto` takes what was read and the time as values, and returns a plan: the effects to apply and the output to print.
+Only the root package and `jot_store` touch the outside world.
+Each of the two pure crates has a `clippy.toml` that disallows the I/O APIs, so a call to one fails `just clippy`.
+`just crate-rules` checks the rest from `cargo metadata`: dependencies point one way, the pure crates use only `serde`, `serde_json` and `anyhow` from outside, no async runtime is in the graph, the disallow lists keep their entries, and package names start with `jot` and use underscores.
+Clippy reads only the nearest `clippy.toml`, so those files repeat the root one's settings.
+The code is blocking `std`; there is no async runtime.
 
 ## Install
 

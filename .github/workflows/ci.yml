@@ -130,6 +130,21 @@ jobs:
           just-version: "1.58.0"
       - run: just plugin-check
 
+  crate-rules:
+    name: Crate rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: "1.58.0"
+      - run: just crate-rules
+
   ci-job-parity:
     name: CI job parity
     runs-on: ubuntu-latest
@@ -202,6 +217,7 @@ jobs:
       - doc
       - msrv
       - plugin-check
+      - crate-rules
       - ci-job-parity
       - workflow-lint
       - supply-chain

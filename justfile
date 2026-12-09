@@ -16,12 +16,12 @@ default:
 
 # Everything CI runs, cheapest first so a formatting slip fails in seconds.
 [doc("Everything CI runs")]
-ci: fmt-check plugin-check ci-job-parity workflow-lint clippy test doc msrv deny
+ci: fmt-check plugin-check crate-rules ci-job-parity workflow-lint clippy test doc msrv deny
     @echo ""
     @echo "✓ ci passed"
 
 # The fast subset worth running before every commit.
-pre-commit: fmt-check plugin-check clippy test
+pre-commit: fmt-check plugin-check crate-rules clippy test
     @echo ""
     @echo "✓ pre-commit passed"
 
@@ -67,6 +67,11 @@ deny:
 # Marketplace, plugin, hooks and skill manifests are well-formed and agree.
 plugin-check:
     cargo xtask plugin-check
+
+# The crates keep the sans-io split: dependency direction and allowlist, the
+# pure crates' clippy.toml disallow lists, package names.
+crate-rules:
+    cargo xtask crate-rules
 
 # Every `just ci` recipe has a CI job, and every job gates the `CI` check.
 ci-job-parity:

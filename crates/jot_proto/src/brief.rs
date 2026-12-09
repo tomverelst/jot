@@ -1,9 +1,10 @@
-//! The records `jot` keeps: briefs, `/jot` turns in flight, waiting pointers,
-//! and the rule that expires all three; plus what `jot ls` returns and the
-//! summary and age a brief is shown with.
+//! The records `jot` keeps (briefs, `/jot` turns in flight, waiting pointers),
+//! brief ids, the rule that expires all three records, and the summary and
+//! age a brief is shown with.
 
 use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -16,11 +17,20 @@ pub(crate) const SUMMARY_CHARS: usize = 60;
 /// How long a brief, a waiting pointer or a pending turn lives.
 pub(crate) const EXPIRY: Duration = Duration::from_secs(48 * 60 * 60);
 
+/// Length of a generated brief id, in base-36 digits.
+const ID_LEN: usize = 6;
+
+/// The longest brief id accepted, in characters.
+const ID_MAX_LEN: usize = 16;
+
+/// How many ids [`BriefId::candidates`] offers before the caller gives up.
+const ID_ATTEMPTS: u32 = 64;
+
 /// A saved brief.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Brief {
     /// Short id the user types, as in `/jot load <id>`.
-    pub id: String,
+    pub id: BriefId,
     /// The folder the session ran in.
     pub worktree: PathBuf,
     /// The Claude Code process that wrote it.
@@ -66,6 +76,102 @@ impl Brief {
     }
 }
 
+/// A brief's id: lowercase base-36 only, so a typed id can never name a path
+/// outside the folder that holds the briefs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BriefId(String);
+
+impl BriefId {
+    /// The ids to try, in order, for a brief saved at `now` (and `nanos`
+    /// into that second) by Claude Code process `pid`: the first one no brief
+    /// has yet is the new brief's. When all are taken, give up.
+    pub(crate) fn candidates(now: u64, nanos: u32, pid: u32) -> impl Iterator<Item = Self> {
+        (0..ID_ATTEMPTS).map(move |attempt| {
+            Self(fnv_base36(&[
+                now,
+                u64::from(nanos),
+                u64::from(pid),
+                u64::from(attempt),
+            ]))
+        })
+    }
+
+    /// The id as the user types it.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for BriefId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(&self.0)
+    }
+}
+
+impl FromStr for BriefId {
+    type Err = InvalidId;
+
+    fn from_str(id: &str) -> Result<Self, InvalidId> {
+        let valid = (1..=ID_MAX_LEN).contains(&id.len())
+            && id
+                .chars()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase());
+        if valid {
+            Ok(Self(id.to_owned()))
+        } else {
+            Err(InvalidId(id.to_owned()))
+        }
+    }
+}
+
+impl TryFrom<String> for BriefId {
+    type Error = InvalidId;
+
+    fn try_from(id: String) -> Result<Self, InvalidId> {
+        id.parse()
+    }
+}
+
+impl From<BriefId> for String {
+    fn from(id: BriefId) -> Self {
+        id.0
+    }
+}
+
+/// The text is not a brief id. A typed error, so [`BriefId`] can be a
+/// [`FromStr`] and a serde `try_from` type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidId(String);
+
+impl fmt::Display for InvalidId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "`{}` is not a brief id; `jot ls` lists them", self.0)
+    }
+}
+
+impl std::error::Error for InvalidId {}
+
+/// FNV-1a over the seeds, as [`ID_LEN`] base-36 digits.
+fn fnv_base36(seeds: &[u64]) -> String {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    const BASE: u32 = 36;
+    let mut hash = OFFSET;
+    for byte in seeds.iter().flat_map(|seed| seed.to_le_bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    let mut id = String::with_capacity(ID_LEN);
+    for _ in 0..ID_LEN {
+        let digit = u32::try_from(hash % u64::from(BASE)).unwrap_or(0);
+        id.push(char::from_digit(digit, BASE).unwrap_or('0'));
+        hash /= u64::from(BASE);
+    }
+    id
+}
+
 /// How long ago something happened; shown short: `<1m`, `42m`, `5h`, `2d`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Age {
@@ -96,31 +202,10 @@ impl fmt::Display for Age {
     }
 }
 
-/// What `jot ls` returns: the briefs written in one folder, newest first.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Listing {
-    /// The folder listed.
-    pub worktree: PathBuf,
-    /// When the listing was taken, in seconds since the Unix epoch. Ages are
-    /// relative to it, so showing a listing needs no clock.
-    pub listed_at: u64,
-    /// The folder's unexpired briefs, newest first.
-    pub briefs: Vec<ListedBrief>,
-}
-
-/// One brief in a [`Listing`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListedBrief {
-    /// The brief.
-    pub brief: Brief,
-    /// Whether some Claude process loads it on its next `/clear`.
-    pub waiting: bool,
-}
-
 /// A `/jot` turn in flight: set when the command expands, taken when the turn
 /// stops, so only that turn's final message is saved as the brief.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Turn {
+pub struct Turn {
     /// The prompt the turn answers; the `Stop` payload carries the same id.
     pub prompt_id: String,
     /// The session the turn runs in.
@@ -135,9 +220,9 @@ pub(crate) struct Turn {
 
 /// Points a Claude process at the brief its next `/clear` loads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Waiting {
+pub struct Waiting {
     /// The brief's id.
-    pub id: String,
+    pub id: BriefId,
     /// When the pointer was set, in seconds since the Unix epoch.
     pub created: u64,
 }
@@ -151,10 +236,10 @@ pub(crate) fn is_expired(created: u64, now: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::level::Level;
 
     const NOW: u64 = 1_800_000_000;
     const HOUR: u64 = 60 * 60;
+    const PID: u32 = 4242;
 
     #[test]
     fn records_expire_after_48_hours() {
@@ -168,7 +253,7 @@ mod tests {
 
     fn brief(text: &str) -> Brief {
         Brief {
-            id: "abc123".to_owned(),
+            id: "abc123".parse().unwrap(),
             worktree: PathBuf::from("/work/a"),
             pid: 7,
             session_id: "session".to_owned(),
@@ -205,5 +290,54 @@ mod tests {
     #[test]
     fn age_pads_like_a_string() {
         assert_eq!(format!("{:>4}", Age::between(NOW, NOW)), " <1m");
+    }
+
+    #[test]
+    fn ids_that_could_escape_the_store_are_rejected() {
+        for id in [
+            "../secrets",
+            "a/b",
+            "",
+            "ABC",
+            "x.json",
+            "abcdefghijklmnopq",
+        ] {
+            let err = id.parse::<BriefId>().unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("`{id}` is not a brief id; `jot ls` lists them")
+            );
+        }
+        assert_eq!("abc123".parse::<BriefId>().unwrap().as_str(), "abc123");
+    }
+
+    #[test]
+    fn a_stored_record_with_a_bad_id_does_not_parse() {
+        let waiting = r#"{"id":"../etc","created":1}"#;
+        assert!(serde_json::from_str::<Waiting>(waiting).is_err());
+    }
+
+    #[test]
+    fn candidates_are_valid_distinct_and_seeded() {
+        let ids: Vec<BriefId> = BriefId::candidates(NOW, 0, PID).collect();
+        assert_eq!(ids.len(), usize::try_from(ID_ATTEMPTS).unwrap());
+        for id in &ids {
+            assert_eq!(id.as_str().len(), ID_LEN);
+            assert_eq!(id.as_str().parse::<BriefId>().as_ref(), Ok(id));
+        }
+        let mut distinct = ids.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), ids.len());
+        assert_eq!(
+            BriefId::candidates(NOW, 0, PID).next(),
+            ids.first().cloned(),
+            "the same seed gives the same ids"
+        );
+        assert_ne!(
+            BriefId::candidates(NOW, 1, PID).next(),
+            ids.first().cloned(),
+            "another seed gives other ids"
+        );
     }
 }
