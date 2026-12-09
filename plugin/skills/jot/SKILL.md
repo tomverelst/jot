@@ -20,8 +20,12 @@ A `jot:` line in your context names the level, its word limit, and what the user
 Follow it.
 The limit counts every section except "Kept on request".
 
+The limit is a ceiling, not a target.
+Write the smallest brief that lets a fresh session continue, and stop as soon as it is complete.
+Most briefs should end well under the limit; never pad one to get closer to it.
+
 If there is no `jot:` line, the `jot` binary did not run, and the brief will not be saved.
-Write it anyway: read the level from the first argument (`light`, `mid` or `detailed`; `mid` when it is none of these), treat the remaining arguments as what to keep, keep it to about a page, and end the brief with one line saying that `jot` is not on PATH, so the brief was not saved.
+Write it anyway: read the level from the first argument (`light`, `mid` or `detailed`; `mid` when it is none of these), treat the remaining arguments as what to keep, treat about a page as the limit, and end the brief with one line saying that `jot` is not on PATH, so the brief was not saved.
 
 ## Before writing
 
@@ -63,6 +67,9 @@ Drop a section that has nothing to say instead of padding it.
 
 ### Core (every level)
 
+Keep Core under 150 words at every level.
+A session that reads only Core must still start in the right place, so Core stands on its own; depth goes in the level sections, not here.
+
 - **Goal**: what the user is trying to achieve and what it is for, what done looks like, and the issue key or PR if there is one.
 - **Current state**: what is finished, in progress, and not started.
   Say which parts are verified and how, and which are written but untested.
@@ -76,6 +83,8 @@ Drop a section that has nothing to say instead of padding it.
 Only when the user named something to keep.
 Put here the thing they named, not their request: for `/jot keep the exact error`, the error itself.
 Make it complete and exact, quoting errors, commands, values and wording verbatim, and never shorten this section to meet the limit.
+If the note asks for something this conversation does not contain, say so in one line here instead of guessing or reconstructing it.
+Secrets stay out even when the note asks for them: say where they live instead.
 
 ### `mid` adds
 
@@ -107,10 +116,13 @@ Everything in `mid`, with more depth where it pays off, plus:
   A guess written as a fact will be built on.
 - Leave out the story of the session (outside a `detailed` History).
   The reader needs the state and the reasons, not the order things happened in.
+- Leave out what the fresh session gets anyway: CLAUDE.md and the project's other instruction files, memory, your standing instructions, the tool descriptions, and the git status and environment shown at session start.
+  The state you checked under "Before writing" still belongs in the brief: what it means for the work, such as which uncommitted changes are unfinished and which other worktrees and branches hold work.
+  Mention them only where the brief depends on one, as in "follow the commit rules in CLAUDE.md".
 - Do not paste large file contents or diffs.
   Point to the file or commit.
 - Never include secrets, tokens or credentials.
   Say where they live.
 
 Before you output it, reread the brief once as the fresh session would: could you start the first next step with this alone?
-Fix whatever is missing, and keep within the limit.
+Fix whatever is missing, cut whatever it would not need, and check that Core stays under 150 words and the whole brief within the limit.

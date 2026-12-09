@@ -5,6 +5,8 @@
 //! section, which is never trimmed. `detailed` stays well under the
 //! 10,000-character cap Claude Code puts on a hook's `additionalContext`, so the
 //! brief reaches the next session whole.
+//!
+//! Each limit is a ceiling, not a target: most briefs should end well under it.
 
 use std::fmt;
 use std::str::FromStr;
@@ -17,6 +19,16 @@ pub const LIGHT_WORDS: u32 = 200;
 pub const MID_WORDS: u32 = 500;
 /// Word limit of a `detailed` brief.
 pub const DETAILED_WORDS: u32 = 1200;
+
+/// Word cap of the Core section (goal, current state, next steps), the same at
+/// every level.
+///
+/// Core is what a fresh session reads first and must be enough to start from
+/// on its own, so it stays small whatever the level: a deeper brief adds
+/// sections, not a longer Core. 150 words is about 1,000 characters, a short
+/// paragraph per item, and leaves a `light` brief, which is mostly Core, room
+/// for its title and a line or two under the `light` limit.
+pub const CORE_WORDS: u32 = 150;
 
 /// How much a brief holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -96,6 +108,12 @@ mod tests {
     fn word_limits_grow_with_the_level() {
         assert!(Level::Light.word_limit() < Level::Mid.word_limit());
         assert!(Level::Mid.word_limit() < Level::Detailed.word_limit());
+    }
+
+    #[test]
+    fn core_fits_inside_the_smallest_brief() {
+        assert_eq!(CORE_WORDS, 150);
+        assert!(CORE_WORDS < Level::Light.word_limit());
     }
 
     #[test]
