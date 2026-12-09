@@ -1,6 +1,7 @@
 # jot
 
-Rust CLI (`src/`) plus a config-only Claude Code plugin (`plugin/`).
+Rust CLI (`src/`, crates in `crates/`) plus a config-only Claude Code plugin (`plugin/`).
+`jot_proto` and `jot_claude_hooks` are sans-io: their `clippy.toml` disallows I/O, so keep reading, writing and the clock in `src/` or `jot_store`.
 See PLAN.md.
 
 ## Before committing
@@ -22,6 +23,7 @@ Before pushing, run `just ci`: it runs every check CI runs.
   No `unwrap`/`expect`/`panic`/indexing outside tests.
 - An exception is `#[expect(clippy::lint, reason = "...")]` at the site, never `#[allow]` and never a workspace-wide allow.
 - Errors: `anyhow` everywhere, since no caller branches on the error type.
+  The one typed error is `jot_proto::InvalidId`, because `BriefId` is a `FromStr` and a serde `try_from` type.
 - The toolchain is pinned in `rust-toolchain.toml`; bump it in its own commit.
 
 ## Docs
