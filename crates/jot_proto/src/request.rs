@@ -1,7 +1,7 @@
 //! The `/jot` command: what the user asked for, and the instructions the
 //! model gets for a brief.
 
-use crate::level::Level;
+use crate::level::{CORE_WORDS, Level};
 
 /// `command_name` of the `/jot` skill. Typed as `/jot` or `/jot:jot`, the
 /// plugin skill arrives as `jot:jot` (checked against Claude Code 2.1.339).
@@ -63,7 +63,10 @@ impl Request {
 pub(crate) fn brief_instructions(level: Level, note: Option<&str>) -> String {
     let mut text = format!(
         "jot: write a `{level}` brief. Keep it under {limit} words, not counting the \
-         \"Kept on request\" section.",
+         \"Kept on request\" section. The limit is a ceiling, not a target: write the smallest \
+         brief that lets a fresh session continue, stop when it is complete, and never pad. \
+         Keep Core (goal, current state, next steps) under {CORE_WORDS} words, so a session \
+         that reads only Core still starts in the right place.",
         limit = level.word_limit(),
     );
     match note {
@@ -72,7 +75,9 @@ pub(crate) fn brief_instructions(level: Level, note: Option<&str>) -> String {
                 " The request below names what the user wants kept. Under \"Kept on \
                  request\", give the thing it names, not the request itself: the actual \
                  error, command, value or wording, complete and exact. Never trim it to meet \
-                 the limit. The request:\n\n",
+                 the limit. If it asks for something this conversation does not contain, say \
+                 so in one line there instead of guessing. Secrets stay out even when it asks \
+                 for them. The request:\n\n",
             );
             text.push_str(note);
         }
@@ -136,6 +141,14 @@ mod tests {
         );
         assert!(text.contains("Never trim it"), "{text}");
         assert!(text.contains("not the request itself"), "{text}");
+        assert!(
+            text.contains("does not contain, say so in one line there instead of guessing"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Secrets stay out even when it asks for them"),
+            "{text}"
+        );
         assert!(text.ends_with("so it must hold only the brief."), "{text}");
     }
 
@@ -145,5 +158,31 @@ mod tests {
         assert!(text.starts_with("jot: write a `light` brief."), "{text}");
         assert!(text.contains("under 200 words"), "{text}");
         assert!(text.contains("leave out \"Kept on request\""), "{text}");
+    }
+
+    /// The skill the model reads alongside these instructions.
+    const SKILL: &str = include_str!("../../../plugin/skills/jot/SKILL.md");
+
+    #[test]
+    fn skill_states_the_same_ceiling_and_core_cap() {
+        assert!(SKILL.contains("The limit is a ceiling, not a target."));
+        assert!(SKILL.contains("Keep Core under 150 words at every level."));
+        assert!(SKILL.contains("does not contain, say so in one line here instead of guessing"));
+        assert!(SKILL.contains("Secrets stay out even when the note asks for them"));
+        assert!(SKILL.contains("Leave out what the fresh session gets anyway"));
+    }
+
+    #[test]
+    fn instructions_treat_the_limit_as_a_ceiling_and_cap_core() {
+        for level in [Level::Light, Level::Mid, Level::Detailed] {
+            let text = brief_instructions(level, None);
+            assert!(text.contains("a ceiling, not a target"), "{text}");
+            assert!(text.contains("the smallest brief"), "{text}");
+            assert!(text.contains("never pad"), "{text}");
+            assert!(
+                text.contains("Keep Core (goal, current state, next steps) under 150 words"),
+                "{text}"
+            );
+        }
     }
 }
