@@ -62,7 +62,7 @@ jot/
 ```
 
 Dependencies point one way: `jot` uses all three crates, `jot_store` uses `jot_proto` for the record types, and `jot_proto` uses `jot_claude_hooks`.
-Planned: `claude_transcript`, the transcript as typed values, for the v0.2 meter and recall.
+Planned: `jot_claude_transcript`, the transcript as typed values, for the v0.2 meter and recall.
 
 The plugin is config only (skill and hook wiring).
 All logic lives in the Rust crates; the `jot` binary must be on `PATH`.
