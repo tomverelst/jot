@@ -90,3 +90,8 @@ bump version:
 # Print the release version.
 version:
     cargo xtask version
+
+# The release workflow's gate: a `v<version>` tag on a green commit on main.
+# Reads GITHUB_REF, GITHUB_SHA and GITHUB_REPOSITORY; `--report-only` for a dry run.
+release-gate *args:
+    cargo xtask release-gate {{args}}

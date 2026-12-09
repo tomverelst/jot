@@ -169,6 +169,15 @@ mod tests {
     }
 
     #[test]
+    fn real_release_passes() {
+        const RELEASE: &str = include_str!("../../.github/workflows/release.yml");
+        assert_eq!(
+            check_workflow("release.yml", RELEASE).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
     fn action_pinned_to_a_tag() {
         planted(
             "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",

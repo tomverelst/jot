@@ -28,6 +28,13 @@ pub fn cargo_version(root: &Path) -> Result<String> {
         .context("no `version` in Cargo.toml's [workspace.package]")
 }
 
+/// The `version` in the plugin's `plugin.json`, if it has one.
+pub fn plugin_version(root: &Path) -> Result<Option<String>> {
+    let text = fs::read_to_string(root.join(PLUGIN_JSON))
+        .with_context(|| format!("reading {PLUGIN_JSON}"))?;
+    plugin_json_version(&text)
+}
+
 /// Sets the release version everywhere it is kept.
 pub fn bump(root: &Path, version: &str) -> Result<()> {
     if !is_semver(version) {

@@ -1,0 +1,226 @@
+name: Release
+
+# Not a check (declared in OTHER_WORKFLOWS in xtask/src/ci_parity.rs):
+# publishes a tagged commit once `CI` passed on it.
+#
+#   gate     `just release-gate`: the tag is `v<version>`, Cargo.toml and
+#            plugin.json carry that version, the commit is on `main`, and the
+#            latest `CI` check run on it concluded `success`
+#   deny     cargo-deny again (an advisory can appear after CI ran)
+#   build    `jot` for each target, from the tagged commit with the toolchain
+#            rust-toolchain.toml pins, on a native runner; `jot-<target>.tar.gz`
+#   package  SHA256SUMS over the archives, in a job with no permissions
+#   attest   build provenance for the archives
+#   release  the GitHub Release: the archives and SHA256SUMS, with notes
+#            generated from what changed since the previous release
+#
+# A manual dispatch is a dry run: gate (report only), deny, build and
+# package, then it stops. No input makes it publish.
+#
+# No rust-cache here: a cache written by another workflow must not reach a
+# release build.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    name: Release gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # checkout
+      checks: read # the `CI` check runs on the commit
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # `origin/main` and the tags, for the on-main check.
+          fetch-depth: 0
+      - run: rustup toolchain install
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: "1.58.0"
+      - name: Tag, versions, branch and CI status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISPATCH: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          if [ "$DISPATCH" = "true" ]; then
+            just release-gate --report-only
+          else
+            just release-gate
+          fi
+      - id: version
+        run: echo "version=$(just version)" >> "$GITHUB_OUTPUT"
+
+  deny:
+    name: Supply chain (cargo-deny)
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: "1.58.0"
+      - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
+        with:
+          tool: cargo-deny@0.20.2
+      - run: just deny
+
+  # Every target builds on a runner of its own OS: the x86_64 macOS build is a
+  # target added on the arm64 runner (Apple's linker covers both), and the
+  # Linux builds run on Ubuntu 22.04 so the binaries need glibc 2.35, not
+  # the newest runner's.
+  build:
+    name: Build (${{ matrix.target }})
+    needs: gate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.gate.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install rustup if the image lacks it
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+      - name: The pinned toolchain and the target
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+      - run: cargo build --release --locked --package jot --target "$TARGET"
+      - name: The binary runs and reports the release version
+        run: |
+          reported="$("target/$TARGET/release/jot" --version)"
+          echo "$reported"
+          if [ "$reported" != "jot $VERSION" ]; then
+            echo "::error::expected \`jot $VERSION\`, got \`$reported\`"
+            exit 1
+          fi
+      - name: Archive
+        run: |
+          # No version in the name, so `releases/latest/download/` links stay put.
+          name="jot-$TARGET"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/jot" README.md LICENSE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  package:
+    name: Checksums
+    needs: [deny, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    env:
+      # One archive per target in the build matrix.
+      TARGETS: 4
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+      - name: SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum -- *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          if [ "$(wc -l < SHA256SUMS)" -ne "$TARGETS" ]; then
+            echo "::error::expected $TARGETS archives"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+
+  attest:
+    name: Attest
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write # the OIDC token Sigstore signs the provenance with
+      attestations: write # store the attestation
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: The archives are the ones SHA256SUMS lists
+        working-directory: dist
+        run: sha256sum --check SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+
+  release:
+    name: GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [gate, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the release and upload its assets
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: Create the release with the archives and SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          prerelease=()
+          case "$VERSION" in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "v$VERSION" --repo "$REPO" --verify-tag --generate-notes \
+            --title "v$VERSION" "${prerelease[@]}" dist/*.tar.gz dist/SHA256SUMS

@@ -25,7 +25,10 @@ use crate::workflow_lint::is_yaml;
 const AGGREGATOR: &str = "ci-success";
 
 /// Workflows besides `ci.yml`, each with why it is not part of `CI`.
-const OTHER_WORKFLOWS: &[(&str, &str)] = &[];
+const OTHER_WORKFLOWS: &[(&str, &str)] = &[(
+    "release.yml",
+    "not a check: publishes a tagged commit once `CI` passed on it",
+)];
 
 pub fn check(root: &Path) -> Result<Vec<String>> {
     let workflows = root.join(".github").join("workflows");
@@ -267,8 +270,16 @@ mod tests {
         planted(
             NONE,
             NONE,
-            &["release.yml"],
-            "`release.yml` is not declared",
+            &["nightly.yml"],
+            "`nightly.yml` is not declared",
+        );
+    }
+
+    #[test]
+    fn the_release_workflow_is_declared() {
+        assert_eq!(
+            problems(CI, JUSTFILE, &["release.yml"]),
+            Vec::<String>::new()
         );
     }
 
