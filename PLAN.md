@@ -34,12 +34,12 @@ jot/
 ├── Cargo.toml
 ├── src/
 │   ├── main.rs          # binary: clap, calls `Jot`, prints the result
+│   ├── cli.rs           # binary: the `jot ls` table
 │   ├── lib.rs           # library crate `jot`
 │   ├── jot.rs           # `Jot`: wires store, hook core and clock
 │   ├── hook.rs          # sans-io core: event + state + time -> plan
 │   ├── store.rs         # edge: ~/.claude/jot, keyed by worktree + claude pid
-│   ├── brief.rs         # brief, turn, waiting records and expiry
-│   ├── format.rs        # `jot ls` listing, summary, age
+│   ├── brief.rs         # brief, turn, waiting, listing; summary, age, expiry
 │   ├── clock.rs
 │   ├── level.rs
 │   ├── meter.rs

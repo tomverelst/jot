@@ -5,9 +5,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use crate::brief::Brief;
+use crate::brief::{Brief, ListedBrief, Listing};
 use crate::clock::Clock;
-use crate::format::{Listed, Listing};
 use crate::hook::{Event, Inputs, Intent, Output};
 use crate::store::{Store, worktree_key};
 
@@ -82,14 +81,14 @@ impl Jot {
             .store
             .list(&worktree, now)?
             .into_iter()
-            .map(|brief| Listed {
+            .map(|brief| ListedBrief {
                 waiting: waiting.contains(&brief.id),
                 brief,
             })
             .collect();
         Ok(Listing {
             worktree,
-            now,
+            listed_at: now,
             briefs,
         })
     }

@@ -15,7 +15,6 @@
 
 mod brief;
 mod clock;
-mod format;
 mod hook;
 mod jot;
 mod level;
@@ -23,9 +22,8 @@ mod meter;
 mod recall;
 mod store;
 
-pub use crate::brief::Brief;
+pub use crate::brief::{Age, Brief, ListedBrief, Listing};
 pub use crate::clock::Clock;
-pub use crate::format::{Listed, Listing};
 pub use crate::hook::{Decision, Event, HookSpecificOutput, Output};
 pub use crate::jot::{Jot, run_hook};
 pub use crate::level::Level;

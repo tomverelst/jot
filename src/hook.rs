@@ -28,7 +28,6 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::brief::{Brief, Turn, Waiting, is_expired};
-use crate::format::age;
 use crate::level::Level;
 
 /// `command_name` of the `/jot` skill. Typed as `/jot` or `/jot:jot`, the
@@ -438,7 +437,7 @@ impl Intent {
                         "jot: brief {} ({}, written {} ago) is waiting; /clear to continue from it.",
                         brief.id,
                         brief.level,
-                        age(brief.created, now)
+                        brief.age(now)
                     ))),
                     effects: vec![Effect::SetWaiting(Waiting {
                         id: brief.id,
@@ -580,7 +579,7 @@ fn load_after_clear(state: State, now: u64) -> Plan {
                 folder = brief.worktree.display(),
                 id = brief.id,
                 level = brief.level,
-                age = age(brief.created, now),
+                age = brief.age(now),
                 text = brief.text,
             );
             Output {

@@ -1,6 +1,8 @@
 //! The `jot` binary: parses the command line, runs the [`Jot`] operation it
 //! names, and prints the result.
 
+mod cli;
+
 use std::io::{self, Write};
 
 use anyhow::{Context, Result, bail};
@@ -63,7 +65,7 @@ fn main() -> Result<()> {
         }
         Command::Ls => {
             let cwd = std::env::current_dir().context("reading the current folder")?;
-            write!(out, "{}", Jot::from_env()?.list(&cwd)?)?;
+            cli::write_listing(&mut out, &Jot::from_env()?.list(&cwd)?)?;
         }
         Command::Show { id } => writeln!(out, "{}", Jot::from_env()?.show(&id)?.text)?,
         Command::Drop { id } => {
