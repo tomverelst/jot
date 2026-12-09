@@ -8,11 +8,14 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 
-const EXPANSION_MID_WITH_NOTE: &str =
-    include_str!("fixtures/user_prompt_expansion_mid_with_note.json");
-const EXPANSION_DROP: &str = include_str!("fixtures/user_prompt_expansion_drop.json");
-const STOP: &str = include_str!("fixtures/stop.json");
-const SESSION_START_CLEAR: &str = include_str!("fixtures/session_start_clear.json");
+const EXPANSION_MID_WITH_NOTE: &str = include_str!(
+    "../crates/jot_claude_hooks/tests/fixtures/user_prompt_expansion_mid_with_note.json"
+);
+const EXPANSION_DROP: &str =
+    include_str!("../crates/jot_claude_hooks/tests/fixtures/user_prompt_expansion_drop.json");
+const STOP: &str = include_str!("../crates/jot_claude_hooks/tests/fixtures/stop.json");
+const SESSION_START_CLEAR: &str =
+    include_str!("../crates/jot_claude_hooks/tests/fixtures/session_start_clear.json");
 
 /// The Claude Code process the hooks claim to run under.
 const CLAUDE_PID: &str = "4242";

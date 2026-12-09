@@ -1,8 +1,8 @@
-//! How the `jot` binary shows what the library returns.
+//! How the `jot` binary shows what `jot_proto` returns.
 
 use std::io::{self, Write};
 
-use jot::{ListedBrief, Listing};
+use jot_proto::cli::{ListedBrief, Listing};
 
 /// The legend `jot ls` adds when a brief in it is waiting.
 const WAITING_LEGEND: &str = "* waiting: the next /clear in its Claude session loads it.";
@@ -34,7 +34,7 @@ pub fn write_listing(out: &mut impl Write, listing: &Listing) -> io::Result<()> 
 mod tests {
     use std::path::PathBuf;
 
-    use jot::{Brief, Level};
+    use jot_proto::{Brief, Level};
 
     use super::*;
 
@@ -48,7 +48,7 @@ mod tests {
             listed_at: NOW,
             briefs: vec![ListedBrief {
                 brief: Brief {
-                    id: BRIEF_ID.to_owned(),
+                    id: BRIEF_ID.parse().unwrap(),
                     worktree: PathBuf::from(WORKTREE),
                     pid: 7,
                     session_id: "session".to_owned(),

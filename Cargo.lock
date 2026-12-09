@@ -189,7 +189,37 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "jot_claude_hooks",
+ "jot_proto",
+ "jot_store",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "jot_claude_hooks"
+version = "0.1.0"
+dependencies = [
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "jot_proto"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jot_claude_hooks",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "jot_store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jot_proto",
  "serde_json",
  "tempfile",
 ]

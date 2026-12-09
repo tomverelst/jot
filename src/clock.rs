@@ -1,26 +1,26 @@
 //! Where [`Jot`](crate::Jot) gets the time from.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// A source of the current time, in seconds since the Unix epoch.
+/// A source of the current time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Clock {
     /// The system clock.
     System,
-    /// Always this time; for tests.
+    /// Always this many seconds since the Unix epoch; for tests.
     Fixed(u64),
 }
 
 impl Clock {
-    /// The current time, in seconds since the Unix epoch. A system clock set
-    /// before the epoch reads as the epoch.
+    /// The time since the Unix epoch. A system clock set before the epoch
+    /// reads as the epoch.
     #[must_use]
-    pub fn now(self) -> u64 {
+    pub fn now(self) -> Duration {
         match self {
             Self::System => SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_secs()),
-            Self::Fixed(now) => now,
+                .unwrap_or_default(),
+            Self::Fixed(secs) => Duration::from_secs(secs),
         }
     }
 }
@@ -33,11 +33,11 @@ mod tests {
 
     #[test]
     fn fixed_clock_stands_still() {
-        assert_eq!(Clock::Fixed(NOW).now(), NOW);
+        assert_eq!(Clock::Fixed(NOW).now(), Duration::from_secs(NOW));
     }
 
     #[test]
     fn system_clock_is_past_the_epoch() {
-        assert!(Clock::System.now() > 0);
+        assert!(Clock::System.now() > Duration::ZERO);
     }
 }

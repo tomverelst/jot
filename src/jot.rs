@@ -1,18 +1,20 @@
-//! [`Jot`]: the store, the hook core and a clock, wired together.
+//! [`Jot`]: the driver. It reads what `jot_proto` asks for from the store,
+//! hands it over with the time, and applies the plan it gets back.
 
+use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use jot_claude_hooks::{Event, Output};
+use jot_proto::cli::{self, Listing};
+use jot_proto::{
+    Brief, BriefId, Effect, Inputs, Intent, Key, Lookup, Snapshot, State, Turn, Waiting,
+};
+use jot_store::Store;
 
-use crate::brief::{Brief, ListedBrief, Listing};
 use crate::clock::Clock;
-use crate::hook::{Event, Inputs, Intent, Output};
-use crate::store::{Store, worktree_key};
-
-/// Environment variable Claude Code sets for its hooks to the pid of the
-/// Claude Code process.
-const CLAUDE_PID_ENV: &str = "CLAUDE_PID";
 
 /// Every operation `jot` offers, over one store and one clock.
 #[derive(Debug, Clone)]
@@ -28,16 +30,6 @@ impl Jot {
         Self { store, clock }
     }
 
-    /// `jot` as the process environment sets it up: the default store and
-    /// the system clock.
-    ///
-    /// # Errors
-    ///
-    /// When neither `JOT_DIR` nor `HOME` names a place for the store.
-    pub fn from_env() -> Result<Self> {
-        Ok(Self::new(Store::new(Store::default_root()?), Clock::System))
-    }
-
     /// Act on one hook event in Claude Code process `pid` and return the
     /// output to print, if any.
     ///
@@ -45,26 +37,98 @@ impl Jot {
     ///
     /// When the store cannot be read or written, except for `/jot drop` and
     /// `/jot load`, which answer that with a reason in the output.
-    pub fn hook(&self, pid: u32, event: Event) -> Result<Option<Output>> {
-        let mut intent = Intent::from_event(event);
-        if let Intent::Write { worktree, .. } = &mut intent {
-            *worktree = worktree_key(worktree);
+    pub fn hook(&self, pid: u32, mut event: Event) -> Result<Option<Output>> {
+        if let Event::UserPromptExpansion(expansion) = &mut event {
+            expansion.cwd = worktree_key(&expansion.cwd);
         }
+        let intent = Intent::from_event(event);
         let now = self.clock.now();
         if intent.prunes() {
-            self.store.prune(now)?;
+            self.prune(now.as_secs())?;
         }
         self.plan_and_apply(&intent, pid, now)
             .or_else(|err| intent.failure(err))
     }
 
     /// Load what `intent` needs, plan, apply the effects, return the output.
-    fn plan_and_apply(&self, intent: &Intent, pid: u32, now: u64) -> Result<Option<Output>> {
-        let state = self.store.load(pid, &intent.lookup())?;
-        let new_id = self.store.fresh_id(pid, now)?;
-        let plan = intent.plan(state, Inputs { pid, now, new_id });
-        self.store.apply(pid, &plan.effects)?;
+    fn plan_and_apply(&self, intent: &Intent, pid: u32, now: Duration) -> Result<Option<Output>> {
+        let state = self.load(pid, &intent.lookup())?;
+        let new_id = self.fresh_id(pid, now)?;
+        let inputs = Inputs {
+            pid,
+            now: now.as_secs(),
+            new_id,
+        };
+        let plan = intent.plan(state, inputs);
+        self.apply(&plan.effects)?;
         Ok(plan.output)
+    }
+
+    /// Read what `lookup` asks for about Claude process `pid`, as stored.
+    fn load(&self, pid: u32, lookup: &Lookup) -> Result<State> {
+        let mut state = State::default();
+        match lookup {
+            Lookup::Nothing => {}
+            Lookup::PendingTurn => state.pending = self.store.read::<Turn>(&pid)?,
+            Lookup::Waiting => state.waiting = self.store.read::<Waiting>(&pid)?,
+            Lookup::WaitingBrief => {
+                state.waiting = self.store.read::<Waiting>(&pid)?;
+                if let Some(waiting) = &state.waiting {
+                    match self.store.read::<Brief>(&waiting.id) {
+                        Ok(brief) => state.brief = brief,
+                        Err(err) => state.unreadable_brief = Some(format!("{err:#}")),
+                    }
+                }
+            }
+            Lookup::Brief(id) => state.brief = self.store.read::<Brief>(id)?,
+        }
+        Ok(state)
+    }
+
+    /// The first candidate id no brief in the store has.
+    fn fresh_id(&self, pid: u32, now: Duration) -> Result<BriefId> {
+        for id in BriefId::candidates(now.as_secs(), now.subsec_nanos(), pid) {
+            if !self.store.exists::<Brief>(&id)? {
+                return Ok(id);
+            }
+        }
+        bail!(
+            "could not find a free brief id in {}",
+            self.store.root().display()
+        )
+    }
+
+    /// Apply a plan's effects, in order.
+    fn apply(&self, effects: &[Effect]) -> Result<()> {
+        for effect in effects {
+            match effect {
+                Effect::BeginTurn { pid, turn } => self.store.write(pid, turn)?,
+                Effect::SaveBrief(brief) => self.store.write(&brief.id, brief)?,
+                Effect::SetWaiting { pid, waiting } => self.store.write(pid, waiting)?,
+                Effect::Remove(Key::Brief(id)) => {
+                    self.store.remove::<Brief>(id)?;
+                }
+                Effect::Remove(Key::Waiting(pid)) => {
+                    self.store.remove::<Waiting>(pid)?;
+                }
+                Effect::Remove(Key::Pending(pid)) => {
+                    self.store.remove::<Turn>(pid)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sweep out expired and corrupt records; returns the store as it was
+    /// listed.
+    fn prune(&self, now: u64) -> Result<Snapshot> {
+        let snapshot = Snapshot {
+            briefs: self.store.list()?,
+            waiting: self.store.list()?,
+            pending: self.store.list()?,
+        };
+        self.apply(&snapshot.prune(now))?;
+        Ok(snapshot)
     }
 
     /// `jot ls`: the briefs written in `cwd`, newest first.
@@ -73,24 +137,9 @@ impl Jot {
     ///
     /// When the store cannot be read or pruned.
     pub fn list(&self, cwd: &Path) -> Result<Listing> {
-        let now = self.clock.now();
-        self.store.prune(now)?;
-        let worktree = worktree_key(cwd);
-        let waiting = self.store.waiting_ids(now)?;
-        let briefs = self
-            .store
-            .list(&worktree, now)?
-            .into_iter()
-            .map(|brief| ListedBrief {
-                waiting: waiting.contains(&brief.id),
-                brief,
-            })
-            .collect();
-        Ok(Listing {
-            worktree,
-            listed_at: now,
-            briefs,
-        })
+        let now = self.clock.now().as_secs();
+        let snapshot = self.prune(now)?;
+        Ok(cli::list(&worktree_key(cwd), &snapshot, now))
     }
 
     /// `jot show <id>`: the brief.
@@ -99,9 +148,8 @@ impl Jot {
     ///
     /// When there is no such unexpired brief or the id is malformed.
     pub fn show(&self, id: &str) -> Result<Brief> {
-        self.store
-            .get(id, self.clock.now())?
-            .with_context(|| format!("no brief `{id}`; `jot ls` lists this folder's briefs"))
+        let id: BriefId = id.parse()?;
+        cli::show(&id, self.store.read(&id)?, self.clock.now().as_secs())
     }
 
     /// `jot drop <id>`: delete the brief.
@@ -110,41 +158,39 @@ impl Jot {
     ///
     /// When there is no such brief or the id is malformed.
     pub fn discard(&self, id: &str) -> Result<()> {
-        if !self.store.remove(id)? {
-            bail!("no brief `{id}`; `jot ls` lists this folder's briefs");
-        }
-        Ok(())
+        let id: BriefId = id.parse()?;
+        let effect = cli::discard(&id, self.store.exists::<Brief>(&id)?)?;
+        self.apply(&[effect])
     }
 }
 
-/// Run one hook: read the payload from `input`, act on it with the `Jot`
-/// that `jot` builds, and return the output to print, if any. `jot` is only
-/// called for an event `jot` handles.
-///
-/// The hook runs for the Claude process in `$CLAUDE_PID`, which Claude Code
-/// sets for its hooks, falling back to the parent process: the hook's shell
-/// execs `jot hook`, so that is Claude Code too.
+/// Run one hook for Claude Code process `pid`: read the payload from
+/// `input`, act on it with the `Jot` that `jot` builds, and return the output
+/// to print, if any. `jot` is only called for an event `jot` handles.
 ///
 /// A hook must never break the user's session, so this never fails: an error
 /// becomes a `systemMessage` the user sees, and the caller exits 0. Exit 2
 /// would block the prompt and any other code is only visible in debug output.
-pub fn run_hook(mut input: impl Read, jot: impl FnOnce() -> Result<Jot>) -> Option<Output> {
+pub fn run_hook(
+    mut input: impl Read,
+    pid: u32,
+    jot: impl FnOnce() -> Result<Jot>,
+) -> Option<Output> {
     let mut payload = String::new();
     let outcome = input
         .read_to_string(&mut payload)
         .context("reading the hook payload")
-        .and_then(|_| Event::parse(&payload))
+        .and_then(|_| Event::parse(&payload).context("parsing the hook payload"))
         .and_then(|event| match event {
             Event::Other => Ok(None),
-            event => jot()?.hook(claude_pid(), event),
+            event => jot()?.hook(pid, event),
         });
     outcome.unwrap_or_else(|err| Some(Output::message(format!("jot: {err:#}"))))
 }
 
-/// The Claude Code process this hook runs for.
-fn claude_pid() -> u32 {
-    std::env::var(CLAUDE_PID_ENV)
-        .ok()
-        .and_then(|pid| pid.trim().parse().ok())
-        .unwrap_or_else(std::os::unix::process::parent_id)
+/// The folder a session runs in, as the store keys it: resolved through
+/// symlinks (macOS reports `/tmp` as `/private/tmp`), or as given when it
+/// cannot be resolved.
+fn worktree_key(cwd: &Path) -> PathBuf {
+    fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned())
 }

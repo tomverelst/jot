@@ -1,16 +1,22 @@
-//! The core loop through the library: captured hook payloads fed to [`Jot`]
+//! The core loop through the driver: captured hook payloads fed to [`Jot`]
 //! over a store in a temporary folder, at a fixed time.
 
 use std::path::Path;
 
-use jot::{Clock, Decision, Event, Jot, Level, Output, Store, run_hook};
+use jot::{Clock, Jot, run_hook};
+use jot_claude_hooks::{Decision, Event, Output};
+use jot_proto::Level;
+use jot_store::Store;
 use serde_json::{Value, json};
 
-const EXPANSION_MID_WITH_NOTE: &str =
-    include_str!("fixtures/user_prompt_expansion_mid_with_note.json");
-const EXPANSION_DROP: &str = include_str!("fixtures/user_prompt_expansion_drop.json");
-const STOP: &str = include_str!("fixtures/stop.json");
-const SESSION_START_CLEAR: &str = include_str!("fixtures/session_start_clear.json");
+const EXPANSION_MID_WITH_NOTE: &str = include_str!(
+    "../crates/jot_claude_hooks/tests/fixtures/user_prompt_expansion_mid_with_note.json"
+);
+const EXPANSION_DROP: &str =
+    include_str!("../crates/jot_claude_hooks/tests/fixtures/user_prompt_expansion_drop.json");
+const STOP: &str = include_str!("../crates/jot_claude_hooks/tests/fixtures/stop.json");
+const SESSION_START_CLEAR: &str =
+    include_str!("../crates/jot_claude_hooks/tests/fixtures/session_start_clear.json");
 
 /// The `cwd` in every fixture.
 const FIXTURE_CWD: &str = "/home/user/project";
@@ -50,7 +56,7 @@ fn jot_and_stop(jot: &Jot, pid: u32) -> String {
     jot.hook(pid, event(EXPANSION_MID_WITH_NOTE)).unwrap();
     jot.hook(pid, event(STOP)).unwrap();
     let listing = jot.list(Path::new(FIXTURE_CWD)).unwrap();
-    listing.briefs.first().unwrap().brief.id.clone()
+    listing.briefs.first().unwrap().brief.id.to_string()
 }
 
 #[test]
@@ -71,11 +77,11 @@ fn full_loop_saves_the_jot_turn_and_loads_it_after_clear() {
     assert_eq!(listed.brief.text, FIXTURE_BRIEF_TEXT);
     assert_eq!(listed.brief.level, Level::Mid);
     assert_eq!(listed.brief.pid, PID);
-    assert_eq!(jot.show(&listed.brief.id).unwrap(), listed.brief);
+    assert_eq!(jot.show(listed.brief.id.as_str()).unwrap(), listed.brief);
 
     let loaded = jot.hook(PID, event(SESSION_START_CLEAR)).unwrap().unwrap();
     let context = context(&loaded);
-    assert!(context.contains(&listed.brief.id), "{context}");
+    assert!(context.contains(listed.brief.id.as_str()), "{context}");
     assert!(context.ends_with(FIXTURE_BRIEF_TEXT), "{context}");
 
     assert_eq!(
@@ -198,12 +204,12 @@ fn other_commands_write_nothing() {
 #[test]
 fn unknown_events_never_build_a_jot() {
     let payload = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash"}"#;
-    assert_eq!(run_hook(payload.as_bytes(), || unreachable!()), None);
+    assert_eq!(run_hook(payload.as_bytes(), PID, || unreachable!()), None);
 }
 
 #[test]
 fn malformed_payload_becomes_a_system_message() {
-    let output = run_hook("not json".as_bytes(), || unreachable!()).unwrap();
+    let output = run_hook("not json".as_bytes(), PID, || unreachable!()).unwrap();
     let message = output.system_message.unwrap();
     assert!(
         message.starts_with("jot: parsing the hook payload"),
@@ -213,7 +219,7 @@ fn malformed_payload_becomes_a_system_message() {
 
 #[test]
 fn a_jot_that_cannot_be_built_becomes_a_system_message() {
-    let output = run_hook(STOP.as_bytes(), || anyhow::bail!("no store")).unwrap();
+    let output = run_hook(STOP.as_bytes(), PID, || anyhow::bail!("no store")).unwrap();
     assert_eq!(output.system_message.as_deref(), Some("jot: no store"));
 }
 
@@ -225,5 +231,77 @@ fn show_and_drop_of_an_unknown_brief_fail() {
     jot.discard(&id).unwrap();
     for err in [jot.show(&id).unwrap_err(), jot.discard(&id).unwrap_err()] {
         assert!(err.to_string().starts_with("no brief"), "{err}");
+    }
+}
+
+#[test]
+fn clear_whose_brief_is_corrupt_prunes_it_and_is_a_normal_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    let id = jot_and_stop(&jot, PID);
+    let file = dir.path().join("briefs").join(format!("{id}.json"));
+    std::fs::write(&file, "{not json").unwrap();
+
+    assert_eq!(jot.hook(PID, event(SESSION_START_CLEAR)).unwrap(), None);
+    assert!(!file.exists(), "the /clear prunes the corrupt brief first");
+    assert!(
+        !dir.path()
+            .join("waiting")
+            .join(format!("{PID}.json"))
+            .exists()
+    );
+}
+
+#[test]
+fn briefs_saved_in_the_same_second_get_their_own_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    let first = jot_and_stop(&jot, PID);
+    jot_and_stop(&jot, PID);
+    let listing = jot.list(Path::new(FIXTURE_CWD)).unwrap();
+    let ids: Vec<String> = listing
+        .briefs
+        .iter()
+        .map(|listed| listed.brief.id.to_string())
+        .collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(ids.contains(&first), "{ids:?}");
+    assert_ne!(ids.first(), ids.get(1));
+}
+
+#[test]
+fn listing_prunes_expired_and_corrupt_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let earlier = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    let expired = jot_and_stop(&earlier, PID);
+    let corrupt = dir.path().join("briefs").join("garbage.json");
+    std::fs::write(&corrupt, "{not json").unwrap();
+
+    let two_days = 48 * 60 * MINUTE;
+    let later = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW + two_days));
+    assert_eq!(later.list(Path::new(FIXTURE_CWD)).unwrap().briefs, []);
+    let briefs = dir.path().join("briefs");
+    assert!(!briefs.join(format!("{expired}.json")).exists());
+    assert!(!corrupt.exists());
+    assert!(
+        !dir.path()
+            .join("waiting")
+            .join(format!("{PID}.json"))
+            .exists()
+    );
+}
+
+#[test]
+fn show_and_drop_of_a_malformed_id_fail_with_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    for err in [
+        jot.show("../etc").unwrap_err(),
+        jot.discard("../etc").unwrap_err(),
+    ] {
+        assert_eq!(
+            err.to_string(),
+            "`../etc` is not a brief id; `jot ls` lists them"
+        );
     }
 }
