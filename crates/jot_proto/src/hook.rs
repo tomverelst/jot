@@ -15,10 +15,11 @@
 //! `/jot drop` and `/jot load <id>` are answered here: the expansion is
 //! blocked and `reason` tells the user the outcome, so no model turn runs.
 //!
-//! An [`Event`] becomes an [`Intent`]. The intent names the [`Lookup`] it
-//! needs; the caller reads that into a [`State`], and [`Intent::plan`] turns
-//! it and the run's [`Inputs`] (pid, time, a free brief id) into a [`Plan`]:
-//! the [`Effect`]s for the caller to apply and the [`Output`] to print.
+//! An [`Event`] becomes an [`Intent`], and [`Intent::plan`] turns it, every
+//! [`Records`] in the store and the run's [`Inputs`] (pid, time) into a
+//! [`Plan`]: the [`Effect`]s for the caller to apply and the [`Output`] to
+//! print. Every `/jot` command and every `/clear` prunes expired and corrupt
+//! records first, as the plan's first effects.
 
 use std::path::PathBuf;
 
@@ -28,7 +29,7 @@ use jot_claude_hooks::{
 
 use crate::brief::{Brief, BriefId, Turn, Waiting, is_expired};
 use crate::level::Level;
-use crate::record::{Effect, Key};
+use crate::record::{Effect, Key, Records};
 use crate::request::{COMMAND_NAMES, Request, brief_instructions};
 
 /// Shown when the expansion carries no `prompt_id` to match its `Stop` by.
@@ -73,48 +74,15 @@ pub enum Intent {
     LoadAfterClear,
 }
 
-/// What the caller reads from the store, for this Claude process, before the
-/// intent plans.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Lookup {
-    /// Nothing.
-    Nothing,
-    /// The pending turn, into [`State::pending`].
-    PendingTurn,
-    /// The waiting pointer, into [`State::waiting`].
-    Waiting,
-    /// The waiting pointer and the brief it names, into [`State::waiting`]
-    /// and [`State::brief`]. A brief that cannot be read is no error: the
-    /// reason goes into [`State::unreadable_brief`].
-    WaitingBrief,
-    /// The brief with this id, into [`State::brief`].
-    Brief(BriefId),
-}
-
-/// What the store holds for this Claude process, as far as the [`Lookup`]
-/// asked. Records come as stored, expired or not; the plan decides.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct State {
-    /// The `/jot` turn in flight.
-    pub pending: Option<Turn>,
-    /// The pointer to the brief the next `/clear` loads.
-    pub waiting: Option<Waiting>,
-    /// The brief looked up: by id, or the one `waiting` names.
-    pub brief: Option<Brief>,
-    /// Why the brief `waiting` names could not be read, if it could not.
-    pub unreadable_brief: Option<String>,
-}
-
-/// What a hook run brings besides the event and the store's state: the plan
-/// decides whether it uses them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a hook run brings besides the event and the records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Inputs {
     /// The Claude Code process the hook runs for.
     pub pid: u32,
     /// The current time, in seconds since the Unix epoch.
     pub now: u64,
-    /// An id no brief in the store has, for a brief this run may save.
-    pub new_id: BriefId,
+    /// Nanoseconds into the current second: entropy for a new brief's id.
+    pub nanos: u32,
 }
 
 /// What to do for one event: apply `effects` in order, then print `output`.
@@ -162,30 +130,31 @@ impl Intent {
         }
     }
 
-    /// Whether the caller sweeps out expired records first (see
-    /// [`Snapshot::prune`](crate::Snapshot::prune)): on every `/jot` command
-    /// and every `/clear`, never on the `Stop` of every turn.
-    #[must_use]
-    pub fn prunes(&self) -> bool {
+    /// Whether the plan sweeps out expired and corrupt records first: on
+    /// every `/jot` command and every `/clear`, never on the `Stop` of every
+    /// turn.
+    fn prunes(&self) -> bool {
         !matches!(self, Self::Ignore | Self::Finish { .. })
     }
 
-    /// What the plan needs from the store.
+    /// The plan for this intent over every record in the store.
     #[must_use]
-    pub fn lookup(&self) -> Lookup {
-        match self {
-            Self::Ignore | Self::Write { .. } | Self::LoadWithoutId => Lookup::Nothing,
-            Self::Drop => Lookup::Waiting,
-            Self::Load(id) => id.parse().map_or(Lookup::Nothing, Lookup::Brief),
-            Self::Finish { .. } => Lookup::PendingTurn,
-            Self::LoadAfterClear => Lookup::WaitingBrief,
+    pub fn plan(&self, records: &Records, inputs: Inputs) -> Plan {
+        let mut effects = if self.prunes() {
+            records.prune(inputs.now)
+        } else {
+            Vec::new()
+        };
+        let plan = self.plan_after_prune(records, inputs);
+        effects.extend(plan.effects);
+        Plan {
+            effects,
+            output: plan.output,
         }
     }
 
-    /// The plan for this intent, given the [`State`] its [`Lookup`] found
-    /// and this run's [`Inputs`].
-    #[must_use]
-    pub fn plan(&self, state: State, inputs: Inputs) -> Plan {
+    /// The plan, past any prune: records a prune removes are read as absent.
+    fn plan_after_prune(&self, records: &Records, inputs: Inputs) -> Plan {
         let Inputs { pid, now, .. } = inputs;
         match self {
             Self::Ignore => Plan::default(),
@@ -223,7 +192,7 @@ impl Intent {
                     output: Some(output),
                 }
             }
-            Self::Drop => match state.waiting.filter(|w| !is_expired(w.created, now)) {
+            Self::Drop => match records.live_waiting(pid, now) {
                 Some(waiting) => Plan {
                     output: Some(Output::block(format!(
                         "jot: dropped brief {}; the next /clear is a normal clear.",
@@ -231,12 +200,12 @@ impl Intent {
                     ))),
                     effects: vec![
                         Effect::Remove(Key::Waiting(pid)),
-                        Effect::Remove(Key::Brief(waiting.id)),
+                        Effect::Remove(Key::Brief(waiting.id.clone())),
                     ],
                 },
                 None => blocked("jot: no brief is waiting; the next /clear is a normal clear."),
             },
-            Self::Load(id) => load(id, state, pid, now),
+            Self::Load(id) => load(id, records, pid, now),
             Self::LoadWithoutId => {
                 blocked("jot: say which brief, as in `/jot load <id>`; `jot ls` lists them.")
             }
@@ -245,13 +214,13 @@ impl Intent {
                 session_id,
                 message,
             } => finish(
-                state,
+                records,
                 prompt_id.as_deref(),
                 session_id,
                 message.as_deref(),
                 inputs,
             ),
-            Self::LoadAfterClear => load_after_clear(state, pid, now),
+            Self::LoadAfterClear => load_after_clear(records, pid, now),
         }
     }
 
@@ -287,14 +256,17 @@ fn could_not_load(id: &str, err: &dyn std::fmt::Display) -> Output {
 }
 
 /// `/jot load <id>`: a valid, unexpired brief becomes the waiting one.
-fn load(typed: &str, state: State, pid: u32, now: u64) -> Plan {
-    if let Err(err) = typed.parse::<BriefId>() {
-        return Plan {
-            effects: Vec::new(),
-            output: Some(could_not_load(typed, &err)),
-        };
-    }
-    match state.brief.filter(|b| !is_expired(b.created, now)) {
+fn load(typed: &str, records: &Records, pid: u32, now: u64) -> Plan {
+    let id = match typed.parse::<BriefId>() {
+        Ok(id) => id,
+        Err(err) => {
+            return Plan {
+                effects: Vec::new(),
+                output: Some(could_not_load(typed, &err)),
+            };
+        }
+    };
+    match records.live_brief(&id, now) {
         Some(brief) => Plan {
             output: Some(Output::block(format!(
                 "jot: brief {} ({}, written {} ago) is waiting; /clear to continue from it.",
@@ -304,10 +276,7 @@ fn load(typed: &str, state: State, pid: u32, now: u64) -> Plan {
             ))),
             effects: vec![Effect::SetWaiting {
                 pid,
-                waiting: Waiting {
-                    id: brief.id,
-                    created: now,
-                },
+                waiting: Waiting { id, created: now },
             }],
         },
         None => blocked(&format!(
@@ -319,17 +288,25 @@ fn load(typed: &str, state: State, pid: u32, now: u64) -> Plan {
 /// A turn stopped. The pending turn goes either way, so an interrupted `/jot`
 /// turn can never claim a later turn's message; it is saved only when it is
 /// the turn that stopped (same prompt id) and has not expired. A `Stop`
-/// without a prompt id matches nothing.
+/// without a prompt id matches nothing. A pending turn that cannot be read
+/// stays, and the user is told why, until a `/jot` command prunes it.
 fn finish(
-    state: State,
+    records: &Records,
     prompt_id: Option<&str>,
     session_id: &str,
     message: Option<&str>,
     inputs: Inputs,
 ) -> Plan {
-    let Inputs { pid, now, new_id } = inputs;
-    let Some(turn) = state.pending else {
-        return Plan::default();
+    let Inputs { pid, now, nanos } = inputs;
+    let turn = match records.pending(pid) {
+        None => return Plan::default(),
+        Some(Err(why)) => {
+            return Plan {
+                effects: Vec::new(),
+                output: Some(Output::message(format!("jot: {why}"))),
+            };
+        }
+        Some(Ok(turn)) => turn,
     };
     let finish_turn = Effect::Remove(Key::Pending(pid));
     let same_turn = prompt_id == Some(turn.prompt_id.as_str());
@@ -348,17 +325,25 @@ fn finish(
             )),
         };
     }
+    let Some(id) = records.free_id(now, nanos, pid) else {
+        return Plan {
+            effects: vec![finish_turn],
+            output: Some(Output::message(
+                "jot: could not find a free brief id, so nothing was saved.",
+            )),
+        };
+    };
     let output = Output::message(format!(
-        "jot: saved brief {new_id}. /clear to continue from it in a fresh session, or /jot drop \
+        "jot: saved brief {id}. /clear to continue from it in a fresh session, or /jot drop \
          to discard it."
     ));
     let waiting = Waiting {
-        id: new_id.clone(),
+        id: id.clone(),
         created: now,
     };
     let brief = Brief {
-        id: new_id,
-        worktree: turn.worktree,
+        id,
+        worktree: turn.worktree.clone(),
         pid,
         session_id: session_id.to_owned(),
         level: turn.level,
@@ -377,42 +362,29 @@ fn finish(
 
 /// `/clear`: the waiting pointer goes, so one `/clear` loads the brief once;
 /// the brief itself stays for `jot ls`.
-fn load_after_clear(state: State, pid: u32, now: u64) -> Plan {
-    if state
-        .waiting
-        .is_none_or(|waiting| is_expired(waiting.created, now))
-    {
+fn load_after_clear(records: &Records, pid: u32, now: u64) -> Plan {
+    let Some(waiting) = records.live_waiting(pid, now) else {
         return Plan::default();
-    }
-    let clear_waiting = Effect::Remove(Key::Waiting(pid));
-    if let Some(err) = state.unreadable_brief {
-        return Plan {
-            effects: vec![clear_waiting],
-            output: Some(Output::message(format!("jot: {err}"))),
-        };
-    }
-    let output = state
-        .brief
-        .filter(|brief| !is_expired(brief.created, now))
-        .map(|brief| {
-            let context = format!(
-                "This session continues work from the session the user just cleared, which ran \
-                 in {folder}. Its handoff brief follows (jot brief {id}, {level}, written {age} \
-                 ago). Take it as your starting point: check the state it describes before you \
-                 rely on it, then carry on from its next steps.\n\n{text}",
-                folder = brief.worktree.display(),
-                id = brief.id,
-                level = brief.level,
-                age = brief.age(now),
-                text = brief.text,
-            );
-            Output {
-                system_message: Some(format!("jot: loaded brief {} into this session.", brief.id)),
-                ..Output::context(SESSION_START, context)
-            }
-        });
+    };
+    let output = records.live_brief(&waiting.id, now).map(|brief| {
+        let context = format!(
+            "This session continues work from the session the user just cleared, which ran \
+             in {folder}. Its handoff brief follows (jot brief {id}, {level}, written {age} \
+             ago). Take it as your starting point: check the state it describes before you \
+             rely on it, then carry on from its next steps.\n\n{text}",
+            folder = brief.worktree.display(),
+            id = brief.id,
+            level = brief.level,
+            age = brief.age(now),
+            text = brief.text,
+        );
+        Output {
+            system_message: Some(format!("jot: loaded brief {} into this session.", brief.id)),
+            ..Output::context(SESSION_START, context)
+        }
+    });
     Plan {
-        effects: vec![clear_waiting],
+        effects: vec![Effect::Remove(Key::Waiting(pid))],
         output,
     }
 }
@@ -423,6 +395,7 @@ mod tests {
 
     use super::*;
     use crate::brief::EXPIRY;
+    use crate::record::Stored;
 
     const CWD: &str = "/home/user/project";
     const PROMPT_ID: &str = "5040fff0-ae2c-4e21-a7dc-d1140ff1bfc9";
@@ -430,11 +403,12 @@ mod tests {
     const COMMAND: &str = "jot:jot";
     const BRIEF_TEXT: &str = "BRIEF mid keep the exact error";
     const PID: u32 = 4242;
+    const OTHER_PID: u32 = 4343;
     const NOW: u64 = 1_800_000_000;
-    const BRIEF_ID: &str = "abc123";
+    const NANOS: u32 = 0;
     const OLDER_BRIEF_ID: &str = "old123";
-    /// Why a brief file could not be read.
-    const UNREADABLE: &str = "parsing /store/briefs/abc123.json: EOF while parsing";
+    /// Why a record could not be read.
+    const CORRUPT: &str = "parsing /store/pending/4242.json: EOF while parsing";
 
     /// `/jot <args>` in `CWD`, as Claude Code sends it.
     fn expansion(args: &str) -> Expansion {
@@ -466,6 +440,11 @@ mod tests {
         id.parse().unwrap()
     }
 
+    /// The id a brief saved by `inputs()` in an empty store gets.
+    fn new_id() -> BriefId {
+        BriefId::candidates(NOW, NANOS, PID).next().unwrap()
+    }
+
     fn context(output: &Output) -> &str {
         &output
             .hook_specific_output
@@ -485,19 +464,12 @@ mod tests {
         }
     }
 
-    fn pending(turn: Turn) -> State {
-        State {
-            pending: Some(turn),
-            ..State::default()
-        }
-    }
-
-    /// A run in process `PID` at `NOW`, with `BRIEF_ID` free for a new brief.
+    /// A run in process `PID` at `NOW`.
     fn inputs() -> Inputs {
         Inputs {
             pid: PID,
             now: NOW,
-            new_id: id(BRIEF_ID),
+            nanos: NANOS,
         }
     }
 
@@ -520,13 +492,41 @@ mod tests {
         }
     }
 
+    fn stored_brief(brief: Brief) -> Stored<Brief> {
+        Stored {
+            id: brief.id.clone(),
+            record: Ok(brief),
+        }
+    }
+
+    fn pending(turn: Turn) -> Records {
+        Records {
+            pending: vec![Stored {
+                id: PID,
+                record: Ok(turn),
+            }],
+            ..Records::default()
+        }
+    }
+
+    /// `PID` waits on `waiting`, and the store holds `briefs`.
+    fn waiting_on(waiting: Waiting, briefs: Vec<Brief>) -> Records {
+        Records {
+            waiting: vec![Stored {
+                id: PID,
+                record: Ok(waiting),
+            }],
+            briefs: briefs.into_iter().map(stored_brief).collect(),
+            ..Records::default()
+        }
+    }
+
     #[test]
     fn jot_with_level_and_note_begins_a_turn_and_passes_limit_and_note() {
         let jot = Intent::from_event(Event::UserPromptExpansion(expansion(
             "mid keep the exact error",
         )));
-        assert_eq!(jot.lookup(), Lookup::Nothing);
-        let plan = jot.plan(State::default(), inputs());
+        let plan = jot.plan(&Records::default(), inputs());
 
         assert_eq!(
             plan.effects,
@@ -535,9 +535,8 @@ mod tests {
                 turn: turn()
             }]
         );
-        let output = plan.output.unwrap();
         assert_eq!(
-            output,
+            plan.output.unwrap(),
             Output::context(
                 USER_PROMPT_EXPANSION,
                 brief_instructions(Level::Mid, Some("keep the exact error"))
@@ -548,7 +547,7 @@ mod tests {
     #[test]
     fn jot_without_a_note_asks_for_a_brief_at_the_level() {
         let light = Intent::from_event(Event::UserPromptExpansion(expansion("light")));
-        let output = light.plan(State::default(), inputs()).output.unwrap();
+        let output = light.plan(&Records::default(), inputs()).output.unwrap();
         assert_eq!(context(&output), brief_instructions(Level::Light, None));
     }
 
@@ -559,7 +558,7 @@ mod tests {
             ..expansion("")
         };
         let plan = Intent::from_event(Event::UserPromptExpansion(expansion))
-            .plan(State::default(), inputs());
+            .plan(&Records::default(), inputs());
         assert_eq!(plan.effects, []);
         let output = plan.output.unwrap();
         assert_eq!(output.system_message.as_deref(), Some(NO_PROMPT_ID));
@@ -569,31 +568,107 @@ mod tests {
     #[test]
     fn stop_of_the_jot_turn_saves_its_message_and_sets_it_waiting() {
         let stop = Intent::from_event(Event::Stop(stop()));
-        assert_eq!(stop.lookup(), Lookup::PendingTurn);
-        let plan = stop.plan(pending(turn()), inputs());
+        let plan = stop.plan(&pending(turn()), inputs());
+        let saved = Brief {
+            id: new_id(),
+            ..brief(OLDER_BRIEF_ID, NOW)
+        };
         assert_eq!(
             plan.effects,
             [
                 Effect::Remove(Key::Pending(PID)),
-                Effect::SaveBrief(brief(BRIEF_ID, NOW)),
+                Effect::SaveBrief(saved),
                 Effect::SetWaiting {
                     pid: PID,
-                    waiting: waiting(BRIEF_ID)
+                    waiting: Waiting {
+                        id: new_id(),
+                        created: NOW
+                    }
                 },
             ]
         );
         let message = plan.output.unwrap().system_message.unwrap();
         assert!(
-            message.starts_with(&format!("jot: saved brief {BRIEF_ID}.")),
+            message.starts_with(&format!("jot: saved brief {}.", new_id())),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_new_brief_skips_ids_the_store_has_even_corrupt_ones() {
+        let mut records = pending(turn());
+        let mut candidates = BriefId::candidates(NOW, NANOS, PID);
+        let taken = candidates.next().unwrap();
+        let corrupt = candidates.next().unwrap();
+        let free = candidates.next().unwrap();
+        records.briefs = vec![
+            stored_brief(Brief {
+                id: taken.clone(),
+                ..brief(OLDER_BRIEF_ID, NOW)
+            }),
+            Stored {
+                id: corrupt,
+                record: Err(CORRUPT.to_owned()),
+            },
+        ];
+        let plan = Intent::from_event(Event::Stop(stop())).plan(&records, inputs());
+        let saved = plan.effects.iter().find_map(|effect| match effect {
+            Effect::SaveBrief(brief) => Some(brief.id.clone()),
+            _ => None,
+        });
+        assert_eq!(saved, Some(free));
+    }
+
+    #[test]
+    fn with_every_id_taken_nothing_is_saved_and_the_user_is_told() {
+        let mut records = pending(turn());
+        records.briefs = BriefId::candidates(NOW, NANOS, PID)
+            .map(|id| Stored {
+                id,
+                record: Err(CORRUPT.to_owned()),
+            })
+            .collect();
+        let plan = Intent::from_event(Event::Stop(stop())).plan(&records, inputs());
+        assert_eq!(plan.effects, [Effect::Remove(Key::Pending(PID))]);
+        let message = plan.output.unwrap().system_message.unwrap();
+        assert!(
+            message.contains("could not find a free brief id"),
             "{message}"
         );
     }
 
     #[test]
     fn stop_without_a_jot_turn_does_nothing() {
+        let other_process = Records {
+            pending: vec![Stored {
+                id: OTHER_PID,
+                record: Ok(turn()),
+            }],
+            ..Records::default()
+        };
+        for records in [Records::default(), other_process] {
+            assert_eq!(
+                Intent::from_event(Event::Stop(stop())).plan(&records, inputs()),
+                Plan::default()
+            );
+        }
+    }
+
+    #[test]
+    fn stop_with_a_corrupt_pending_turn_says_why_and_keeps_it() {
+        let records = Records {
+            pending: vec![Stored {
+                id: PID,
+                record: Err(CORRUPT.to_owned()),
+            }],
+            ..Records::default()
+        };
         assert_eq!(
-            Intent::from_event(Event::Stop(stop())).plan(State::default(), inputs()),
-            Plan::default()
+            Intent::from_event(Event::Stop(stop())).plan(&records, inputs()),
+            Plan {
+                effects: Vec::new(),
+                output: Some(Output::message(format!("jot: {CORRUPT}"))),
+            }
         );
     }
 
@@ -608,7 +683,7 @@ mod tests {
             ..stop()
         };
         assert_eq!(
-            Intent::from_event(Event::Stop(later)).plan(pending(turn()), inputs()),
+            Intent::from_event(Event::Stop(later)).plan(&pending(turn()), inputs()),
             finished_only
         );
         let no_prompt_id = Stop {
@@ -616,7 +691,7 @@ mod tests {
             ..stop()
         };
         assert_eq!(
-            Intent::from_event(Event::Stop(no_prompt_id)).plan(pending(turn()), inputs()),
+            Intent::from_event(Event::Stop(no_prompt_id)).plan(&pending(turn()), inputs()),
             finished_only,
             "a Stop without a prompt id matches no turn"
         );
@@ -628,7 +703,7 @@ mod tests {
             created: NOW - EXPIRY.as_secs(),
             ..turn()
         };
-        let plan = Intent::from_event(Event::Stop(stop())).plan(pending(expired), inputs());
+        let plan = Intent::from_event(Event::Stop(stop())).plan(&pending(expired), inputs());
         assert_eq!(plan.effects, [Effect::Remove(Key::Pending(PID))]);
         assert_eq!(plan.output, None);
     }
@@ -639,22 +714,30 @@ mod tests {
             last_assistant_message: Some("  ".to_owned()),
             ..stop()
         };
-        let plan = Intent::from_event(Event::Stop(empty)).plan(pending(turn()), inputs());
+        let plan = Intent::from_event(Event::Stop(empty)).plan(&pending(turn()), inputs());
         assert_eq!(plan.effects, [Effect::Remove(Key::Pending(PID))]);
         let message = plan.output.unwrap().system_message.unwrap();
         assert!(message.contains("nothing was saved"), "{message}");
     }
 
     #[test]
+    fn stop_never_prunes() {
+        let mut records = pending(turn());
+        records.briefs = vec![stored_brief(brief(OLDER_BRIEF_ID, NOW - EXPIRY.as_secs()))];
+        let plan = Intent::from_event(Event::Stop(stop())).plan(&records, inputs());
+        assert!(
+            !plan
+                .effects
+                .contains(&Effect::Remove(Key::Brief(id(OLDER_BRIEF_ID)))),
+            "not on every turn's Stop: {:?}",
+            plan.effects
+        );
+    }
+
+    #[test]
     fn clear_loads_the_waiting_brief_once() {
-        let clear = Intent::from_event(clear());
-        assert_eq!(clear.lookup(), Lookup::WaitingBrief);
-        let state = State {
-            waiting: Some(waiting(BRIEF_ID)),
-            brief: Some(brief(BRIEF_ID, NOW)),
-            ..State::default()
-        };
-        let plan = clear.plan(state, inputs());
+        let records = waiting_on(waiting(OLDER_BRIEF_ID), vec![brief(OLDER_BRIEF_ID, NOW)]);
+        let plan = Intent::from_event(clear()).plan(&records, inputs());
         assert_eq!(plan.effects, [Effect::Remove(Key::Waiting(PID))]);
         let output = plan.output.unwrap();
         assert_eq!(
@@ -666,11 +749,13 @@ mod tests {
             SESSION_START
         );
         let context = context(&output);
-        assert!(context.contains(BRIEF_ID), "{context}");
+        assert!(context.contains(OLDER_BRIEF_ID), "{context}");
         assert!(context.ends_with(BRIEF_TEXT), "{context}");
         assert_eq!(
             output.system_message,
-            Some(format!("jot: loaded brief {BRIEF_ID} into this session."))
+            Some(format!(
+                "jot: loaded brief {OLDER_BRIEF_ID} into this session."
+            ))
         );
     }
 
@@ -678,14 +763,10 @@ mod tests {
     fn clear_names_the_folder_the_brief_was_written_in() {
         let elsewhere = Brief {
             worktree: PathBuf::from("/home/user/other"),
-            ..brief(BRIEF_ID, NOW)
+            ..brief(OLDER_BRIEF_ID, NOW)
         };
-        let state = State {
-            waiting: Some(waiting(BRIEF_ID)),
-            brief: Some(elsewhere),
-            ..State::default()
-        };
-        let output = Intent::from_event(clear()).plan(state, inputs()).output;
+        let records = waiting_on(waiting(OLDER_BRIEF_ID), vec![elsewhere]);
+        let output = Intent::from_event(clear()).plan(&records, inputs()).output;
         let context = context(output.as_ref().unwrap());
         assert!(
             context.contains("ran in /home/user/other."),
@@ -694,47 +775,65 @@ mod tests {
     }
 
     #[test]
-    fn clear_with_nothing_waiting_is_a_normal_clear() {
+    fn clear_with_nothing_waiting_here_is_a_normal_clear() {
         assert_eq!(
-            Intent::from_event(clear()).plan(State::default(), inputs()),
+            Intent::from_event(clear()).plan(&Records::default(), inputs()),
             Plan::default()
         );
-        let expired = State {
-            waiting: Some(Waiting {
-                created: NOW - EXPIRY.as_secs(),
-                ..waiting(BRIEF_ID)
-            }),
-            brief: Some(brief(BRIEF_ID, NOW)),
-            ..State::default()
+        let other_process = Records {
+            waiting: vec![Stored {
+                id: OTHER_PID,
+                record: Ok(waiting(OLDER_BRIEF_ID)),
+            }],
+            briefs: vec![stored_brief(brief(OLDER_BRIEF_ID, NOW))],
+            ..Records::default()
         };
         assert_eq!(
-            Intent::from_event(clear()).plan(expired, inputs()),
-            Plan::default()
+            Intent::from_event(clear()).plan(&other_process, inputs()),
+            Plan::default(),
+            "a /clear in another Claude process loads nothing"
         );
     }
 
     #[test]
-    fn clear_whose_brief_is_unreadable_clears_the_pointer_and_says_why() {
-        let state = State {
-            waiting: Some(waiting(BRIEF_ID)),
-            unreadable_brief: Some(UNREADABLE.to_owned()),
-            ..State::default()
+    fn clear_with_an_expired_pointer_prunes_it_and_is_a_normal_clear() {
+        let expired = Waiting {
+            created: NOW - EXPIRY.as_secs(),
+            ..waiting(OLDER_BRIEF_ID)
         };
-        let plan = Intent::from_event(clear()).plan(state, inputs());
-        assert_eq!(plan.effects, [Effect::Remove(Key::Waiting(PID))]);
+        let records = waiting_on(expired, vec![brief(OLDER_BRIEF_ID, NOW)]);
         assert_eq!(
-            plan.output,
-            Some(Output::message(format!("jot: {UNREADABLE}")))
+            Intent::from_event(clear()).plan(&records, inputs()),
+            Plan {
+                effects: vec![Effect::Remove(Key::Waiting(PID))],
+                output: None,
+            }
+        );
+    }
+
+    #[test]
+    fn clear_whose_brief_is_corrupt_prunes_it_and_only_clears_the_pointer() {
+        let mut records = waiting_on(waiting(OLDER_BRIEF_ID), Vec::new());
+        records.briefs = vec![Stored {
+            id: id(OLDER_BRIEF_ID),
+            record: Err(CORRUPT.to_owned()),
+        }];
+        assert_eq!(
+            Intent::from_event(clear()).plan(&records, inputs()),
+            Plan {
+                effects: vec![
+                    Effect::Remove(Key::Brief(id(OLDER_BRIEF_ID))),
+                    Effect::Remove(Key::Waiting(PID)),
+                ],
+                output: None,
+            }
         );
     }
 
     #[test]
     fn clear_whose_brief_is_gone_only_clears_the_pointer() {
-        let state = State {
-            waiting: Some(waiting(BRIEF_ID)),
-            ..State::default()
-        };
-        let plan = Intent::from_event(clear()).plan(state, inputs());
+        let records = waiting_on(waiting(OLDER_BRIEF_ID), Vec::new());
+        let plan = Intent::from_event(clear()).plan(&records, inputs());
         assert_eq!(plan.effects, [Effect::Remove(Key::Waiting(PID))]);
         assert_eq!(plan.output, None);
     }
@@ -745,30 +844,33 @@ mod tests {
             source: SessionSource::Startup,
         }));
         assert_eq!(startup, Intent::Ignore);
-        assert!(!startup.prunes());
-        assert_eq!(startup.lookup(), Lookup::Nothing);
+        let expired = Records {
+            briefs: vec![stored_brief(brief(OLDER_BRIEF_ID, NOW - EXPIRY.as_secs()))],
+            ..Records::default()
+        };
+        assert_eq!(
+            startup.plan(&expired, inputs()),
+            Plan::default(),
+            "nothing to do, nothing pruned"
+        );
     }
 
     #[test]
     fn drop_discards_the_waiting_brief() {
         let drop = Intent::from_event(Event::UserPromptExpansion(expansion("drop")));
-        assert_eq!(drop.lookup(), Lookup::Waiting);
-        let state = State {
-            waiting: Some(waiting(BRIEF_ID)),
-            ..State::default()
-        };
-        let plan = drop.plan(state, inputs());
+        let records = waiting_on(waiting(OLDER_BRIEF_ID), vec![brief(OLDER_BRIEF_ID, NOW)]);
+        let plan = drop.plan(&records, inputs());
         assert_eq!(
             plan.effects,
             [
                 Effect::Remove(Key::Waiting(PID)),
-                Effect::Remove(Key::Brief(id(BRIEF_ID))),
+                Effect::Remove(Key::Brief(id(OLDER_BRIEF_ID))),
             ]
         );
         assert_eq!(
             plan.output,
             Some(Output::block(format!(
-                "jot: dropped brief {BRIEF_ID}; the next /clear is a normal clear."
+                "jot: dropped brief {OLDER_BRIEF_ID}; the next /clear is a normal clear."
             )))
         );
     }
@@ -776,7 +878,7 @@ mod tests {
     #[test]
     fn drop_with_nothing_waiting_says_so() {
         let plan = Intent::from_event(Event::UserPromptExpansion(expansion("drop")))
-            .plan(State::default(), inputs());
+            .plan(&Records::default(), inputs());
         assert_eq!(plan.effects, []);
         let output = plan.output.unwrap();
         assert_eq!(output.decision, Some(Decision::Block));
@@ -784,16 +886,43 @@ mod tests {
     }
 
     #[test]
+    fn jot_commands_prune_expired_and_corrupt_records_first() {
+        let expired_brief = brief(OLDER_BRIEF_ID, NOW - EXPIRY.as_secs());
+        let records = Records {
+            briefs: vec![stored_brief(expired_brief)],
+            pending: vec![Stored {
+                id: OTHER_PID,
+                record: Err(CORRUPT.to_owned()),
+            }],
+            ..Records::default()
+        };
+        let pruned = [
+            Effect::Remove(Key::Brief(id(OLDER_BRIEF_ID))),
+            Effect::Remove(Key::Pending(OTHER_PID)),
+        ];
+        for args in ["mid keep the exact error", "drop", "load", "load abc123"] {
+            let plan = Intent::from_event(Event::UserPromptExpansion(expansion(args)))
+                .plan(&records, inputs());
+            assert_eq!(
+                plan.effects.get(..pruned.len()),
+                Some(&pruned[..]),
+                "{args}"
+            );
+        }
+        let plan = Intent::from_event(clear()).plan(&records, inputs());
+        assert_eq!(plan.effects, pruned, "/clear prunes too");
+    }
+
+    #[test]
     fn load_makes_an_older_brief_the_waiting_one() {
         let load = Intent::from_event(Event::UserPromptExpansion(expansion(&format!(
             "load {OLDER_BRIEF_ID}"
         ))));
-        assert_eq!(load.lookup(), Lookup::Brief(id(OLDER_BRIEF_ID)));
-        let state = State {
-            brief: Some(brief(OLDER_BRIEF_ID, NOW - 60)),
-            ..State::default()
+        let records = Records {
+            briefs: vec![stored_brief(brief(OLDER_BRIEF_ID, NOW - 60))],
+            ..Records::default()
         };
-        let plan = load.plan(state, inputs());
+        let plan = load.plan(&records, inputs());
         assert_eq!(
             plan.effects,
             [Effect::SetWaiting {
@@ -812,38 +941,38 @@ mod tests {
 
     #[test]
     fn load_of_an_unknown_expired_or_malformed_brief_or_no_id_blocks_with_a_reason() {
-        let expired = State {
-            brief: Some(brief(OLDER_BRIEF_ID, NOW - EXPIRY.as_secs())),
-            ..State::default()
+        let expired = Records {
+            briefs: vec![stored_brief(brief(OLDER_BRIEF_ID, NOW - EXPIRY.as_secs()))],
+            ..Records::default()
         };
-        for (args, state, expected) in [
-            ("load abc123", State::default(), "no brief `abc123`"),
+        for (args, records, expected) in [
+            ("load abc123", Records::default(), "no brief `abc123`"),
             (
                 &*format!("load {OLDER_BRIEF_ID}"),
                 expired,
                 "it may have expired",
             ),
-            ("load", State::default(), "say which brief"),
+            ("load", Records::default(), "say which brief"),
             (
                 "load ../etc",
-                State::default(),
+                Records::default(),
                 "jot: could not load brief `../etc`: `../etc` is not a brief id",
             ),
         ] {
             let load = Intent::from_event(Event::UserPromptExpansion(expansion(args)));
-            let plan = load.plan(state, inputs());
-            assert_eq!(plan.effects, [], "{args}");
+            let plan = load.plan(&records, inputs());
             let output = plan.output.unwrap();
+            assert!(
+                !plan
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::SetWaiting { .. })),
+                "{args}"
+            );
             assert_eq!(output.decision, Some(Decision::Block), "{args}");
             let reason = output.reason.unwrap();
             assert!(reason.contains(expected), "{args}: {reason}");
         }
-    }
-
-    #[test]
-    fn malformed_load_id_reads_nothing() {
-        let load = Intent::from_event(Event::UserPromptExpansion(expansion("load ../etc")));
-        assert_eq!(load.lookup(), Lookup::Nothing);
     }
 
     #[test]
@@ -855,28 +984,16 @@ mod tests {
             drop.reason.as_deref(),
             Some("jot: could not drop the brief: disk on fire")
         );
-        let load = Intent::Load(BRIEF_ID.to_owned());
+        let load = Intent::Load(OLDER_BRIEF_ID.to_owned());
         let load = load.failure(failed()).unwrap().unwrap();
         assert_eq!(
             load.reason,
             Some(format!(
-                "jot: could not load brief `{BRIEF_ID}`: disk on fire"
+                "jot: could not load brief `{OLDER_BRIEF_ID}`: disk on fire"
             ))
         );
         let stop = Intent::from_event(Event::Stop(stop()));
         assert!(stop.failure(failed()).is_err());
-    }
-
-    #[test]
-    fn only_jot_commands_and_clear_prune_first() {
-        let expansion = |args| Intent::from_event(Event::UserPromptExpansion(expansion(args)));
-        assert!(expansion("mid keep the exact error").prunes());
-        assert!(expansion("drop").prunes());
-        assert!(Intent::from_event(clear()).prunes());
-        assert!(
-            !Intent::from_event(Event::Stop(stop())).prunes(),
-            "not on every turn's Stop"
-        );
     }
 
     #[test]
@@ -887,7 +1004,7 @@ mod tests {
         };
         let ignored = Intent::from_event(Event::UserPromptExpansion(other));
         assert_eq!(ignored, Intent::Ignore);
-        assert_eq!(ignored.plan(State::default(), inputs()), Plan::default());
+        assert_eq!(ignored.plan(&Records::default(), inputs()), Plan::default());
         assert_eq!(Intent::from_event(Event::Other), Intent::Ignore);
     }
 

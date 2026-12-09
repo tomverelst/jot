@@ -115,38 +115,84 @@ pub enum Effect {
     Remove(Key),
 }
 
-/// A record as a store lists it: its id, and the record unless it could not
-/// be read or parsed.
+/// A record as a store lists it: its id, and the record or why it could not
+/// be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stored<R: Record> {
     /// The id the store keeps it under.
     pub id: R::Id,
-    /// The record; `None` when it is corrupt or unreadable.
-    pub record: Option<R>,
+    /// The record, or why it could not be read or parsed.
+    pub record: Result<R, String>,
 }
 
-/// Every record in a store, as listed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Snapshot {
+/// Every record in a store. Everything expires within two days, so the
+/// caller reads them all and the plans pick what they need.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Records {
     /// The briefs.
     pub briefs: Vec<Stored<Brief>>,
-    /// The waiting pointers.
+    /// The waiting pointers, by Claude Code pid.
     pub waiting: Vec<Stored<Waiting>>,
-    /// The pending turns.
+    /// The pending turns, by Claude Code pid.
     pub pending: Vec<Stored<Turn>>,
 }
 
-impl Snapshot {
+impl Records {
     /// Removes every expired brief, waiting pointer and pending turn, and any
     /// record that is corrupt. A brief another process is waiting on stays
     /// until it expires itself.
-    #[must_use]
-    pub fn prune(&self, now: u64) -> Vec<Effect> {
+    pub(crate) fn prune(&self, now: u64) -> Vec<Effect> {
         let mut effects = expired(&self.briefs, now);
         effects.extend(expired(&self.waiting, now));
         effects.extend(expired(&self.pending, now));
         effects
     }
+
+    /// The brief stored under `id`, readable or not.
+    pub(crate) fn brief(&self, id: &BriefId) -> Option<&Result<Brief, String>> {
+        find(&self.briefs, id)
+    }
+
+    /// The waiting pointer of Claude Code process `pid`, readable or not.
+    pub(crate) fn waiting(&self, pid: u32) -> Option<&Result<Waiting, String>> {
+        find(&self.waiting, &pid)
+    }
+
+    /// The pending turn of Claude Code process `pid`, readable or not.
+    pub(crate) fn pending(&self, pid: u32) -> Option<&Result<Turn, String>> {
+        find(&self.pending, &pid)
+    }
+
+    /// The brief under `id` when it is readable and unexpired at `now`; a
+    /// prune removes every other.
+    pub(crate) fn live_brief(&self, id: &BriefId, now: u64) -> Option<&Brief> {
+        live(self.brief(id), now)
+    }
+
+    /// The waiting pointer of `pid` when it is readable and unexpired.
+    pub(crate) fn live_waiting(&self, pid: u32, now: u64) -> Option<&Waiting> {
+        live(self.waiting(pid), now)
+    }
+
+    /// The first of [`BriefId::candidates`] no stored brief has, readable or
+    /// not.
+    pub(crate) fn free_id(&self, now: u64, nanos: u32, pid: u32) -> Option<BriefId> {
+        BriefId::candidates(now, nanos, pid)
+            .find(|candidate| !self.briefs.iter().any(|stored| stored.id == *candidate))
+    }
+}
+
+fn find<'a, R: Record>(entries: &'a [Stored<R>], id: &R::Id) -> Option<&'a Result<R, String>> {
+    entries
+        .iter()
+        .find(|stored| stored.id == *id)
+        .map(|stored| &stored.record)
+}
+
+fn live<R: Record>(found: Option<&Result<R, String>>, now: u64) -> Option<&R> {
+    found
+        .and_then(|record| record.as_ref().ok())
+        .filter(|record| !is_expired(record.created(), now))
 }
 
 fn expired<R: Record>(entries: &[Stored<R>], now: u64) -> Vec<Effect> {
@@ -156,7 +202,7 @@ fn expired<R: Record>(entries: &[Stored<R>], now: u64) -> Vec<Effect> {
             entry
                 .record
                 .as_ref()
-                .is_none_or(|record| is_expired(record.created(), now))
+                .map_or(true, |record| is_expired(record.created(), now))
         })
         .map(|entry| Effect::Remove(R::key(entry.id.clone())))
         .collect()
@@ -176,6 +222,7 @@ mod tests {
     const OLD_ID: &str = "old123";
     const FRESH_ID: &str = "new123";
     const CORRUPT_ID: &str = "garbage";
+    const CORRUPT: &str = "parsing garbage.json: EOF";
 
     fn id(id: &str) -> BriefId {
         id.parse().unwrap()
@@ -184,7 +231,7 @@ mod tests {
     fn brief(id_text: &str, created: u64) -> Stored<Brief> {
         Stored {
             id: id(id_text),
-            record: Some(Brief {
+            record: Ok(Brief {
                 id: id(id_text),
                 worktree: PathBuf::from("/work/a"),
                 pid: PID,
@@ -199,7 +246,7 @@ mod tests {
     fn waiting(pid: u32, id_text: &str, created: u64) -> Stored<Waiting> {
         Stored {
             id: pid,
-            record: Some(Waiting {
+            record: Ok(Waiting {
                 id: id(id_text),
                 created,
             }),
@@ -209,7 +256,7 @@ mod tests {
     fn pending(pid: u32, created: u64) -> Stored<Turn> {
         Stored {
             id: pid,
-            record: Some(Turn {
+            record: Ok(Turn {
                 prompt_id: "prompt".to_owned(),
                 session_id: "session-a".to_owned(),
                 worktree: PathBuf::from("/work/a"),
@@ -223,13 +270,13 @@ mod tests {
     fn prune_removes_expired_and_corrupt_records_only() {
         let fresh = NOW + 47 * HOUR;
         let corrupt_pending_pid = 9;
-        let snapshot = Snapshot {
+        let records = Records {
             briefs: vec![
                 brief(OLD_ID, NOW),
                 brief(FRESH_ID, fresh),
                 Stored {
                     id: id(CORRUPT_ID),
-                    record: None,
+                    record: Err(CORRUPT.to_owned()),
                 },
             ],
             waiting: vec![waiting(PID, OLD_ID, NOW), waiting(PID + 1, FRESH_ID, fresh)],
@@ -238,12 +285,12 @@ mod tests {
                 pending(OTHER_PID + 1, fresh),
                 Stored {
                     id: corrupt_pending_pid,
-                    record: None,
+                    record: Err(CORRUPT.to_owned()),
                 },
             ],
         };
         assert_eq!(
-            snapshot.prune(NOW + 48 * HOUR),
+            records.prune(NOW + 48 * HOUR),
             [
                 Effect::Remove(Key::Brief(id(OLD_ID))),
                 Effect::Remove(Key::Brief(id(CORRUPT_ID))),
@@ -257,12 +304,7 @@ mod tests {
 
     #[test]
     fn an_empty_store_prunes_nothing() {
-        let empty = Snapshot {
-            briefs: Vec::new(),
-            waiting: Vec::new(),
-            pending: Vec::new(),
-        };
-        assert_eq!(empty.prune(NOW), []);
+        assert_eq!(Records::default().prune(NOW), []);
     }
 
     #[test]

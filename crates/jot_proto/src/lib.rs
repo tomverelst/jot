@@ -8,15 +8,12 @@
 //! the [`Effect`]s it gets back. `clippy.toml` in this crate's folder makes
 //! any such call a lint error.
 //!
-//! A hook run, from the caller's side:
-//!
-//! 1. [`Intent::from_event`] on the parsed event.
-//! 2. When [`Intent::prunes`], list the store into a [`Snapshot`] and apply
-//!    [`Snapshot::prune`].
-//! 3. Read what [`Intent::lookup`] names into a [`State`].
-//! 4. Pick the first of [`BriefId::candidates`] the store has no brief under.
-//! 5. Apply the [`Plan`] from [`Intent::plan`] and print its output; on an
-//!    error in steps 3 to 5, print what [`Intent::failure`] returns.
+//! A hook run, from the caller's side: read every record in the store into
+//! [`Records`] (everything expires within two days, so there are few), call
+//! [`Intent::plan`] with the pid, the time and some entropy in [`Inputs`],
+//! apply the plan's [`Effect`]s in order and print its output. On an error
+//! reading or applying, print what [`Intent::failure`] returns. The `jot ls`,
+//! `jot show` and `jot drop` commands in [`command`] take the records too.
 
 mod brief;
 pub mod command;
@@ -26,6 +23,6 @@ mod record;
 mod request;
 
 pub use crate::brief::{Age, Brief, BriefId, InvalidId, Turn, Waiting};
-pub use crate::hook::{Inputs, Intent, Lookup, Plan, State};
+pub use crate::hook::{Inputs, Intent, Plan};
 pub use crate::level::{Level, NotALevel};
-pub use crate::record::{Effect, Key, Kind, Record, Snapshot, Stored};
+pub use crate::record::{Effect, Key, Kind, Record, Records, Stored};

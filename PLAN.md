@@ -34,7 +34,7 @@ jot/
 ├── Cargo.toml               # workspace, and the `jot` package
 ├── src/                     # `jot`: the driver and the binary
 │   ├── main.rs              # composition root: store, clock and pid from the environment; one command; print
-│   ├── jot.rs               # `Jot`, the driver: load what the core asks for, plan, apply
+│   ├── jot.rs               # `Jot`, the driver: read every record, plan, apply, return the output
 │   ├── clock.rs
 │   ├── cli.rs               # the `jot ls` table
 │   └── lib.rs

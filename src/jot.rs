@@ -1,17 +1,15 @@
-//! [`Jot`]: the driver. It reads what `jot_proto` asks for from the store,
-//! hands it over with the time, and applies the plan it gets back.
+//! [`Jot`]: the driver. It reads every record from the store, hands them to
+//! `jot_proto` with the time, applies the effects it gets back and returns
+//! what to print.
 
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use jot_claude_hooks::{Event, Output};
 use jot_proto::command::{self, Listing};
-use jot_proto::{
-    Brief, BriefId, Effect, Inputs, Intent, Key, Lookup, Snapshot, State, Turn, Waiting,
-};
+use jot_proto::{Brief, Effect, Inputs, Intent, Key, Records, Turn, Waiting};
 use jot_store::Store;
 
 use crate::clock::Clock;
@@ -43,62 +41,60 @@ impl Jot {
         }
         let intent = Intent::from_event(event);
         let now = self.clock.now();
-        if intent.prunes() {
-            self.prune(now.as_secs())?;
-        }
-        self.plan_and_apply(&intent, pid, now)
-            .or_else(|err| intent.failure(err))
-    }
-
-    /// Load what `intent` needs, plan, apply the effects, return the output.
-    fn plan_and_apply(&self, intent: &Intent, pid: u32, now: Duration) -> Result<Option<Output>> {
-        let state = self.load(pid, &intent.lookup())?;
-        let new_id = self.fresh_id(pid, now)?;
         let inputs = Inputs {
             pid,
             now: now.as_secs(),
-            new_id,
+            nanos: now.subsec_nanos(),
         };
-        let plan = intent.plan(state, inputs);
-        self.apply(&plan.effects)?;
-        Ok(plan.output)
+        self.records()
+            .and_then(|records| {
+                let plan = intent.plan(&records, inputs);
+                self.apply(&plan.effects)?;
+                Ok(plan.output)
+            })
+            .or_else(|err| intent.failure(err))
     }
 
-    /// Read what `lookup` asks for about Claude process `pid`, as stored.
-    fn load(&self, pid: u32, lookup: &Lookup) -> Result<State> {
-        let mut state = State::default();
-        match lookup {
-            Lookup::Nothing => {}
-            Lookup::PendingTurn => state.pending = self.store.read::<Turn>(&pid)?,
-            Lookup::Waiting => state.waiting = self.store.read::<Waiting>(&pid)?,
-            Lookup::WaitingBrief => {
-                state.waiting = self.store.read::<Waiting>(&pid)?;
-                if let Some(waiting) = &state.waiting {
-                    match self.store.read::<Brief>(&waiting.id) {
-                        Ok(brief) => state.brief = brief,
-                        Err(err) => state.unreadable_brief = Some(format!("{err:#}")),
-                    }
-                }
-            }
-            Lookup::Brief(id) => state.brief = self.store.read::<Brief>(id)?,
-        }
-        Ok(state)
+    /// `jot ls`: the briefs written in `cwd`, newest first.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read or pruned.
+    pub fn list(&self, cwd: &Path) -> Result<Listing> {
+        let now = self.clock.now().as_secs();
+        let (effects, listing) = command::list(&worktree_key(cwd), &self.records()?, now);
+        self.apply(&effects)?;
+        Ok(listing)
     }
 
-    /// The first candidate id no brief in the store has.
-    fn fresh_id(&self, pid: u32, now: Duration) -> Result<BriefId> {
-        for id in BriefId::candidates(now.as_secs(), now.subsec_nanos(), pid) {
-            if !self.store.exists::<Brief>(&id)? {
-                return Ok(id);
-            }
-        }
-        bail!(
-            "could not find a free brief id in {}",
-            self.store.root().display()
-        )
+    /// `jot show <id>`: the brief.
+    ///
+    /// # Errors
+    ///
+    /// When there is no such unexpired brief or the id is malformed.
+    pub fn show(&self, id: &str) -> Result<Brief> {
+        command::show(id, &self.records()?, self.clock.now().as_secs())
     }
 
-    /// Apply a plan's effects, in order.
+    /// `jot drop <id>`: delete the brief.
+    ///
+    /// # Errors
+    ///
+    /// When there is no such brief or the id is malformed.
+    pub fn discard(&self, id: &str) -> Result<()> {
+        self.apply(&[command::discard(id, &self.records()?)?])
+    }
+
+    /// Every record in the store.
+    fn records(&self) -> Result<Records> {
+        Ok(Records {
+            briefs: self.store.list()?,
+            waiting: self.store.list()?,
+            pending: self.store.list()?,
+        })
+    }
+
+    /// Apply effects, in order.
     fn apply(&self, effects: &[Effect]) -> Result<()> {
         for effect in effects {
             match effect {
@@ -117,50 +113,6 @@ impl Jot {
             }
         }
         Ok(())
-    }
-
-    /// Sweep out expired and corrupt records; returns the store as it was
-    /// listed.
-    fn prune(&self, now: u64) -> Result<Snapshot> {
-        let snapshot = Snapshot {
-            briefs: self.store.list()?,
-            waiting: self.store.list()?,
-            pending: self.store.list()?,
-        };
-        self.apply(&snapshot.prune(now))?;
-        Ok(snapshot)
-    }
-
-    /// `jot ls`: the briefs written in `cwd`, newest first.
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot be read or pruned.
-    pub fn list(&self, cwd: &Path) -> Result<Listing> {
-        let now = self.clock.now().as_secs();
-        let snapshot = self.prune(now)?;
-        Ok(command::list(&worktree_key(cwd), &snapshot, now))
-    }
-
-    /// `jot show <id>`: the brief.
-    ///
-    /// # Errors
-    ///
-    /// When there is no such unexpired brief or the id is malformed.
-    pub fn show(&self, id: &str) -> Result<Brief> {
-        let id: BriefId = id.parse()?;
-        command::show(&id, self.store.read(&id)?, self.clock.now().as_secs())
-    }
-
-    /// `jot drop <id>`: delete the brief.
-    ///
-    /// # Errors
-    ///
-    /// When there is no such brief or the id is malformed.
-    pub fn discard(&self, id: &str) -> Result<()> {
-        let id: BriefId = id.parse()?;
-        let effect = command::discard(&id, self.store.exists::<Brief>(&id)?)?;
-        self.apply(&[effect])
     }
 }
 

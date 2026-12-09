@@ -86,7 +86,7 @@ impl BriefId {
     /// The ids to try, in order, for a brief saved at `now` (and `nanos`
     /// into that second) by Claude Code process `pid`: the first one no brief
     /// has yet is the new brief's. When all are taken, give up.
-    pub fn candidates(now: u64, nanos: u32, pid: u32) -> impl Iterator<Item = Self> {
+    pub(crate) fn candidates(now: u64, nanos: u32, pid: u32) -> impl Iterator<Item = Self> {
         (0..ID_ATTEMPTS).map(move |attempt| {
             Self(fnv_base36(&[
                 now,

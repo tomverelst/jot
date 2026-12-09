@@ -6,9 +6,9 @@
 //! pending/<pid>.json  a `/jot` turn in flight in Claude process <pid>
 //! ```
 //!
-//! This is the file adapter only. It reads, writes, lists and removes the
-//! records `jot_proto` defines, by their kind and id; what has expired, what
-//! a corrupt record means and which ids are valid are `jot_proto`'s calls.
+//! This is the file adapter only. It lists, writes and removes the records
+//! `jot_proto` defines, by their kind and id; what has expired, what a
+//! corrupt record means and which ids are valid are `jot_proto`'s calls.
 //! Every write goes to a temporary file first and is renamed into place, so
 //! a reader never sees half a record.
 
@@ -35,58 +35,9 @@ impl Store {
         Self { root: root.into() }
     }
 
-    /// The root folder.
-    #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    /// The record with this id, or `None` when there is none.
-    ///
-    /// # Errors
-    ///
-    /// When the file cannot be read or does not parse.
-    pub fn read<R: Record>(&self, id: &R::Id) -> Result<Option<R>> {
-        read_json(&self.path::<R>(id))
-    }
-
-    /// Write the record under this id, replacing any there.
-    ///
-    /// # Errors
-    ///
-    /// When the folder or the file cannot be written.
-    pub fn write<R: Record>(&self, id: &R::Id, record: &R) -> Result<()> {
-        write_json(&self.path::<R>(id), record)
-    }
-
-    /// Delete the record with this id. Returns whether it existed.
-    ///
-    /// # Errors
-    ///
-    /// When the file exists but cannot be removed.
-    pub fn remove<R: Record>(&self, id: &R::Id) -> Result<bool> {
-        let path = self.path::<R>(id);
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(true),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(err).with_context(|| format!("removing {}", path.display())),
-        }
-    }
-
-    /// Whether a record with this id exists, readable or not.
-    ///
-    /// # Errors
-    ///
-    /// When that cannot be told.
-    pub fn exists<R: Record>(&self, id: &R::Id) -> Result<bool> {
-        let path = self.path::<R>(id);
-        path.try_exists()
-            .with_context(|| format!("checking {}", path.display()))
-    }
-
     /// Every record of this kind, in no particular order. A file whose name
     /// is not an id is not a record and is left out; a record that cannot be
-    /// read or parsed is listed without its value.
+    /// read or parsed is listed with why.
     ///
     /// # Errors
     ///
@@ -118,12 +69,38 @@ impl Store {
                 Ok(None) => {}
                 Ok(Some(record)) => records.push(Stored {
                     id,
-                    record: Some(record),
+                    record: Ok(record),
                 }),
-                Err(_) => records.push(Stored { id, record: None }),
+                Err(err) => records.push(Stored {
+                    id,
+                    record: Err(format!("{err:#}")),
+                }),
             }
         }
         Ok(records)
+    }
+
+    /// Write the record under this id, replacing any there.
+    ///
+    /// # Errors
+    ///
+    /// When the folder or the file cannot be written.
+    pub fn write<R: Record>(&self, id: &R::Id, record: &R) -> Result<()> {
+        write_json(&self.path::<R>(id), record)
+    }
+
+    /// Delete the record with this id. Returns whether it existed.
+    ///
+    /// # Errors
+    ///
+    /// When the file exists but cannot be removed.
+    pub fn remove<R: Record>(&self, id: &R::Id) -> Result<bool> {
+        let path = self.path::<R>(id);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err).with_context(|| format!("removing {}", path.display())),
+        }
     }
 
     fn dir<R: Record>(&self) -> PathBuf {
@@ -216,23 +193,46 @@ mod tests {
         }
     }
 
+    /// The records of one kind, ordered by id.
+    fn listed<R: Record>(store: &Store) -> Vec<Stored<R>>
+    where
+        R::Id: Ord,
+    {
+        let mut records = store.list::<R>().unwrap();
+        records.sort_by(|a, b| a.id.cmp(&b.id));
+        records
+    }
+
     #[test]
-    fn records_read_back_by_kind_and_id() {
+    fn records_list_back_by_kind_and_id() {
         let (_dir, store) = store();
         let saved = brief(BRIEF_ID);
         store.write(&saved.id, &saved).unwrap();
         store.write(&PID, &waiting()).unwrap();
         store.write(&PID, &turn()).unwrap();
+        store.write(&OTHER_PID, &turn()).unwrap();
 
-        assert_eq!(store.read::<Brief>(&saved.id).unwrap(), Some(saved));
-        assert_eq!(store.read::<Waiting>(&PID).unwrap(), Some(waiting()));
-        assert_eq!(store.read::<Turn>(&PID).unwrap(), Some(turn()));
         assert_eq!(
-            store.read::<Waiting>(&OTHER_PID).unwrap(),
-            None,
-            "another process has its own records"
+            listed::<Brief>(&store),
+            [Stored {
+                id: saved.id.clone(),
+                record: Ok(saved),
+            }]
         );
-        assert_eq!(store.read::<Brief>(&id(OTHER_BRIEF_ID)).unwrap(), None);
+        assert_eq!(
+            listed::<Waiting>(&store),
+            [Stored {
+                id: PID,
+                record: Ok(waiting()),
+            }]
+        );
+        assert_eq!(
+            listed::<Turn>(&store),
+            [PID, OTHER_PID].map(|pid| Stored {
+                id: pid,
+                record: Ok(turn()),
+            })
+        );
     }
 
     #[test]
@@ -260,7 +260,13 @@ mod tests {
             ..turn()
         };
         store.write(&PID, &later).unwrap();
-        assert_eq!(store.read::<Turn>(&PID).unwrap(), Some(later));
+        assert_eq!(
+            listed::<Turn>(&store),
+            [Stored {
+                id: PID,
+                record: Ok(later),
+            }]
+        );
         let files = fs::read_dir(dir.path().join("pending")).unwrap().count();
         assert_eq!(files, 1);
     }
@@ -269,38 +275,33 @@ mod tests {
     fn remove_says_whether_the_record_existed() {
         let (_dir, store) = store();
         store.write(&PID, &waiting()).unwrap();
-        assert!(store.exists::<Waiting>(&PID).unwrap());
         assert!(store.remove::<Waiting>(&PID).unwrap());
-        assert!(!store.exists::<Waiting>(&PID).unwrap());
+        assert_eq!(listed::<Waiting>(&store), []);
         assert!(!store.remove::<Waiting>(&PID).unwrap());
     }
 
     #[test]
-    fn a_corrupt_record_reads_as_an_error_and_lists_without_its_value() {
+    fn a_corrupt_record_lists_with_why() {
         let (dir, store) = store();
         let saved = brief(BRIEF_ID);
         store.write(&saved.id, &saved).unwrap();
         let corrupt = dir.path().join(format!("briefs/{OTHER_BRIEF_ID}.json"));
         fs::write(&corrupt, "{not json").unwrap();
 
-        let err = store.read::<Brief>(&id(OTHER_BRIEF_ID)).unwrap_err();
-        assert!(format!("{err:#}").starts_with("parsing "), "{err:#}");
-        assert!(store.exists::<Brief>(&id(OTHER_BRIEF_ID)).unwrap());
-
-        let mut listed = store.list::<Brief>().unwrap();
-        listed.sort_by(|a, b| a.id.cmp(&b.id));
+        let listed = listed::<Brief>(&store);
         assert_eq!(
-            listed,
-            [
-                Stored {
-                    id: saved.id.clone(),
-                    record: Some(saved),
-                },
-                Stored {
-                    id: id(OTHER_BRIEF_ID),
-                    record: None,
-                },
-            ]
+            listed.first(),
+            Some(&Stored {
+                id: saved.id.clone(),
+                record: Ok(saved),
+            })
+        );
+        let second = listed.get(1).unwrap();
+        assert_eq!(second.id, id(OTHER_BRIEF_ID));
+        let why = second.record.as_ref().unwrap_err();
+        assert!(
+            why.starts_with(&format!("parsing {}: ", corrupt.display())),
+            "{why}"
         );
     }
 
@@ -316,19 +317,18 @@ mod tests {
             store.list::<Turn>().unwrap(),
             [Stored {
                 id: PID,
-                record: Some(turn()),
+                record: Ok(turn()),
             }]
         );
     }
 
     #[test]
-    fn an_empty_store_reads_as_empty_and_creates_nothing() {
+    fn an_empty_store_lists_empty_and_creates_nothing() {
         let (dir, store) = store();
         assert_eq!(store.list::<Brief>().unwrap(), []);
         assert_eq!(store.list::<Waiting>().unwrap(), []);
-        assert_eq!(store.read::<Turn>(&PID).unwrap(), None);
+        assert_eq!(store.list::<Turn>().unwrap(), []);
         assert!(!store.remove::<Turn>(&PID).unwrap());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-        assert_eq!(store.root(), dir.path());
     }
 }
