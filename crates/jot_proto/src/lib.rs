@@ -19,7 +19,7 @@
 //!    error in steps 3 to 5, print what [`Intent::failure`] returns.
 
 mod brief;
-pub mod cli;
+pub mod command;
 mod hook;
 mod level;
 mod record;

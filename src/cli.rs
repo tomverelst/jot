@@ -2,7 +2,7 @@
 
 use std::io::{self, Write};
 
-use jot_proto::cli::{ListedBrief, Listing};
+use jot_proto::command::{ListedBrief, Listing};
 
 /// The legend `jot ls` adds when a brief in it is waiting.
 const WAITING_LEGEND: &str = "* waiting: the next /clear in its Claude session loads it.";

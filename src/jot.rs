@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use jot_claude_hooks::{Event, Output};
-use jot_proto::cli::{self, Listing};
+use jot_proto::command::{self, Listing};
 use jot_proto::{
     Brief, BriefId, Effect, Inputs, Intent, Key, Lookup, Snapshot, State, Turn, Waiting,
 };
@@ -139,7 +139,7 @@ impl Jot {
     pub fn list(&self, cwd: &Path) -> Result<Listing> {
         let now = self.clock.now().as_secs();
         let snapshot = self.prune(now)?;
-        Ok(cli::list(&worktree_key(cwd), &snapshot, now))
+        Ok(command::list(&worktree_key(cwd), &snapshot, now))
     }
 
     /// `jot show <id>`: the brief.
@@ -149,7 +149,7 @@ impl Jot {
     /// When there is no such unexpired brief or the id is malformed.
     pub fn show(&self, id: &str) -> Result<Brief> {
         let id: BriefId = id.parse()?;
-        cli::show(&id, self.store.read(&id)?, self.clock.now().as_secs())
+        command::show(&id, self.store.read(&id)?, self.clock.now().as_secs())
     }
 
     /// `jot drop <id>`: delete the brief.
@@ -159,7 +159,7 @@ impl Jot {
     /// When there is no such brief or the id is malformed.
     pub fn discard(&self, id: &str) -> Result<()> {
         let id: BriefId = id.parse()?;
-        let effect = cli::discard(&id, self.store.exists::<Brief>(&id)?)?;
+        let effect = command::discard(&id, self.store.exists::<Brief>(&id)?)?;
         self.apply(&[effect])
     }
 }
