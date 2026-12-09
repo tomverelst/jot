@@ -15,10 +15,12 @@
 //! reading or applying, print what [`Intent::failure`] returns. The `jot ls`,
 //! `jot show` and `jot drop` commands in [`command`] take the records too.
 //! [`version::warn_once`] adds the warning that the `jot` binary and the
-//! plugin differ to a hook's plan.
+//! plugin differ to a hook's plan. [`dirs`] picks where files are from the
+//! environment the caller passes in.
 
 mod brief;
 pub mod command;
+pub mod dirs;
 mod hook;
 mod level;
 mod record;

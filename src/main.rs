@@ -1,22 +1,37 @@
 //! The `jot` binary, and the composition root: it builds the store, the clock,
 //! the Claude Code pid and the plugin's version from the process environment,
 //! wires them into a [`Jot`], runs the operation the command line names, and
-//! prints the result.
+//! prints the result. Which environment variables name which folders, in
+//! which order, is wired here as [`jot_proto::dirs`] candidates.
 
 mod cli;
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use jot::{Clock, Jot};
 use jot_claude_hooks::{PLUGIN_MANIFEST, PluginManifest};
+use jot_proto::dirs::{self, Candidate, Env};
 use jot_store::Store;
 
 /// Environment variable that overrides the store root, for tests and trials.
 const ROOT_ENV: &str = "JOT_DIR";
+
+/// Environment variable that moves Claude Code's configuration folder from
+/// `~/.claude`; the store lives inside it.
+const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
+
+/// The brief store: `$JOT_DIR`, else `jot` in Claude Code's configuration
+/// folder.
+const STORE_ROOT: &[Candidate] = &[
+    Candidate::var(ROOT_ENV),
+    Candidate::joined(CLAUDE_CONFIG_DIR_ENV, "jot"),
+    Candidate::joined("HOME", ".claude/jot"),
+];
 
 /// Environment variable Claude Code sets for its hooks to the pid of the
 /// Claude Code process.
@@ -25,6 +40,18 @@ const CLAUDE_PID_ENV: &str = "CLAUDE_PID";
 /// Environment variable Claude Code sets for a plugin's hooks to the
 /// plugin's folder.
 const PLUGIN_ROOT_ENV: &str = "CLAUDE_PLUGIN_ROOT";
+
+/// The manifest of the plugin running this hook.
+const PLUGIN_MANIFEST_PATH: &[Candidate] = &[Candidate::joined(PLUGIN_ROOT_ENV, PLUGIN_MANIFEST)];
+
+/// The process environment.
+struct ProcessEnv;
+
+impl Env for ProcessEnv {
+    fn var(&self, name: &str) -> Option<OsString> {
+        std::env::var_os(name)
+    }
+}
 
 /// Compress a long Claude Code session into a short handoff brief.
 #[derive(Debug, Parser)]
@@ -99,26 +126,24 @@ fn main() -> Result<()> {
 
 /// `jot` over the store the environment names and the system clock.
 fn build() -> Result<Jot> {
-    Ok(Jot::new(Store::new(store_root()?), Clock::System))
+    Ok(Jot::new(
+        Store::new(store_root(&ProcessEnv)?),
+        Clock::System,
+    ))
 }
 
-/// `$JOT_DIR` if set, else `~/.claude/jot`.
-fn store_root() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os(ROOT_ENV).filter(|dir| !dir.is_empty()) {
-        return Ok(PathBuf::from(dir));
-    }
-    let home = std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .context("HOME is not set, so the brief store has no place")?;
-    Ok(Path::new(&home).join(".claude").join("jot"))
+/// The first of [`STORE_ROOT`] the environment sets.
+fn store_root(env: &impl Env) -> Result<PathBuf> {
+    let found = dirs::resolve(env, STORE_ROOT).context("the brief store has no place")?;
+    Ok(found.path)
 }
 
 /// The version in the manifest of the plugin running this hook. `None` when
 /// the hook runs outside a plugin or the manifest cannot be read: the
 /// version check is a courtesy, never a reason for a hook to fail.
 fn plugin_version() -> Option<String> {
-    let root = std::env::var_os(PLUGIN_ROOT_ENV).filter(|root| !root.is_empty())?;
-    let text = fs::read_to_string(Path::new(&root).join(PLUGIN_MANIFEST)).ok()?;
+    let manifest = dirs::resolve(&ProcessEnv, PLUGIN_MANIFEST_PATH).ok()?;
+    let text = fs::read_to_string(manifest.path).ok()?;
     PluginManifest::parse(&text).ok()?.version
 }
 
@@ -134,9 +159,70 @@ fn claude_pid() -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use clap::CommandFactory;
 
     use super::*;
+
+    const JOT_DIR: &str = "/jot-dir";
+    const CONFIG_DIR: &str = "/claude-config";
+    const HOME: &str = "/home/user";
+
+    /// An environment from a map.
+    struct MapEnv(BTreeMap<&'static str, &'static str>);
+
+    impl Env for MapEnv {
+        fn var(&self, name: &str) -> Option<OsString> {
+            self.0.get(name).map(OsString::from)
+        }
+    }
+
+    fn store_root_in(vars: &[(&'static str, &'static str)]) -> Result<PathBuf> {
+        store_root(&MapEnv(vars.iter().copied().collect()))
+    }
+
+    #[test]
+    fn the_store_is_jot_dir_first() {
+        let all = [
+            (ROOT_ENV, JOT_DIR),
+            (CLAUDE_CONFIG_DIR_ENV, CONFIG_DIR),
+            ("HOME", HOME),
+        ];
+        assert_eq!(store_root_in(&all).unwrap(), PathBuf::from(JOT_DIR));
+    }
+
+    #[test]
+    fn the_store_is_in_claude_config_dir_without_jot_dir() {
+        let vars = [
+            (ROOT_ENV, ""),
+            (CLAUDE_CONFIG_DIR_ENV, CONFIG_DIR),
+            ("HOME", HOME),
+        ];
+        assert_eq!(
+            store_root_in(&vars).unwrap(),
+            PathBuf::from("/claude-config/jot")
+        );
+    }
+
+    #[test]
+    fn the_store_is_in_home_without_either() {
+        let vars = [(CLAUDE_CONFIG_DIR_ENV, ""), ("HOME", HOME)];
+        assert_eq!(
+            store_root_in(&vars).unwrap(),
+            PathBuf::from("/home/user/.claude/jot")
+        );
+    }
+
+    #[test]
+    fn the_store_without_any_says_what_it_tried() {
+        let err = store_root_in(&[("HOME", "")]).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "the brief store has no place: none of `$JOT_DIR`, `$CLAUDE_CONFIG_DIR/jot`, \
+             `$HOME/.claude/jot` is set"
+        );
+    }
 
     #[test]
     fn cli_definition_is_valid() {

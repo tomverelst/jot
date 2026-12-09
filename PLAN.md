@@ -45,7 +45,7 @@ jot/
 │   ├── jot_claude_hooks/    # Claude Code's hook payloads and replies as serde types; knows nothing of jot
 │   │   └── tests/fixtures/  # captured hook payloads (JSON)
 │   ├── jot_proto/           # sans-io: every decision, from event or command to a plan of effects
-│   └── jot_store/           # the file adapter: records under ~/.claude/jot, by kind and id
+│   └── jot_store/           # the file adapter: records under the store root, by kind and id
 ├── .claude-plugin/
 │   └── marketplace.json     # points at ./plugin
 ├── plugin/
@@ -96,6 +96,7 @@ jot install   # optional, for the meter
 - [x] `jot hook` on `Stop`: save `last_assistant_message` as the brief
 - [x] `jot hook` on `SessionStart` (`source: clear`): inject the brief as `additionalContext`
 - [x] Store: `~/.claude/jot`, keyed by worktree and Claude pid, 48h expiry
+- [x] Store root: `$JOT_DIR`, else `$CLAUDE_CONFIG_DIR/jot`, else `$HOME/.claude/jot`; the order is wired in `src/main.rs` as `jot_proto::dirs` candidates
 - [x] `/jot drop` and `/jot load <id>` handled in the hook, no model turn
 - [x] CLI: `jot ls`, `jot show <id>`, `jot drop <id>`
 
