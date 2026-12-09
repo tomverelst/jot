@@ -73,6 +73,7 @@ All logic lives in the Rust crates; the `jot` binary must be on `PATH`.
 `jot_proto` takes what was read and the time as values, and returns a plan: the effects to apply and the output to print.
 Only the root package and `jot_store` touch the outside world.
 Each of the two pure crates has a `clippy.toml` that disallows the I/O APIs, so a call to one fails `just clippy`.
+`just crate-rules` checks the rest from `cargo metadata`: dependencies point one way, the pure crates use only `serde`, `serde_json` and `anyhow` from outside, no async runtime is in the graph, the disallow lists keep their entries, and package names start with `jot` and use underscores.
 Clippy reads only the nearest `clippy.toml`, so those files repeat the root one's settings.
 The code is blocking `std`; there is no async runtime.
 

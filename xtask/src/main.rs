@@ -7,6 +7,7 @@
 
 mod cargo;
 mod ci_parity;
+mod crate_rules;
 mod plugin;
 mod workflow_lint;
 
@@ -43,6 +44,9 @@ enum Xtask {
     CiJobParity,
     /// Workflows pin actions by SHA, hold read-only permissions and pass zizmor.
     WorkflowLint,
+    /// The crates keep the sans-io split: dependency direction and allowlist,
+    /// the pure crates' disallow lists, package names.
+    CrateRules,
 }
 
 fn run(check: &Xtask, root: &Path) -> Result<()> {
@@ -58,6 +62,7 @@ fn run(check: &Xtask, root: &Path) -> Result<()> {
             plugin::claude_validate(root)
         }
         Xtask::CiJobParity => report("CI job parity", ci_parity::check(root)),
+        Xtask::CrateRules => report("crate rules", crate_rules::check(root)),
         Xtask::WorkflowLint => {
             report("workflow lint", workflow_lint::check(root))?;
             workflow_lint::zizmor(root)

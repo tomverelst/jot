@@ -2,6 +2,7 @@
 
 Rust CLI (`src/`, crates in `crates/`) plus a config-only Claude Code plugin (`plugin/`).
 `jot_proto` and `jot_claude_hooks` are sans-io: their `clippy.toml` disallows I/O, so keep reading, writing and the clock in `src/` or `jot_store`.
+`just crate-rules` checks the dependency direction between the crates; a new crate needs an entry in `xtask/src/crate_rules.rs`.
 See PLAN.md.
 
 ## Before committing
