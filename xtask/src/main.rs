@@ -4,7 +4,10 @@
 //! runs its recipes; each recipe calls one of these subcommands. Checks that
 //! need an optional tool (`cargo-deny`, `zizmor`, an MSRV toolchain) skip with
 //! an explanation locally and fail when `CI` is set.
+//!
+//! Besides the checks: `bump` and `version` keep the release version.
 
+mod bump;
 mod cargo;
 mod ci_parity;
 mod crate_rules;
@@ -47,6 +50,13 @@ enum Xtask {
     /// The crates keep the sans-io split: dependency direction and allowlist,
     /// the pure crates' disallow lists, package names.
     CrateRules,
+    /// Set the release version in Cargo.toml, plugin.json and Cargo.lock.
+    Bump {
+        /// The new version, as `1.2.3` (no `v`).
+        version: String,
+    },
+    /// Print the release version.
+    Version,
 }
 
 fn run(check: &Xtask, root: &Path) -> Result<()> {
@@ -66,6 +76,11 @@ fn run(check: &Xtask, root: &Path) -> Result<()> {
         Xtask::WorkflowLint => {
             report("workflow lint", workflow_lint::check(root))?;
             workflow_lint::zizmor(root)
+        }
+        Xtask::Bump { version } => bump::bump(root, version),
+        Xtask::Version => {
+            println!("{}", bump::cargo_version(root)?);
+            Ok(())
         }
     }
 }

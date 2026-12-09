@@ -278,7 +278,7 @@ fn frontmatter(text: &str) -> Option<&str> {
 }
 
 /// The `version` under `[workspace.package]`.
-fn crate_version(manifest: &str) -> Option<&str> {
+pub fn crate_version(manifest: &str) -> Option<&str> {
     let section = manifest.split("[workspace.package]").nth(1)?;
     let section = section.split("\n[").next()?;
     section.lines().find_map(|line| {
