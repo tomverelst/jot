@@ -44,6 +44,17 @@ impl Event {
     pub fn parse(payload: &str) -> serde_json::Result<Self> {
         serde_json::from_str(payload)
     }
+
+    /// The session the event belongs to, when it names one.
+    #[must_use]
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::UserPromptExpansion(expansion) => Some(&expansion.session_id),
+            Self::Stop(stop) => Some(&stop.session_id),
+            Self::SessionStart(start) => start.session_id.as_deref(),
+            Self::Other => None,
+        }
+    }
 }
 
 /// `UserPromptExpansion` payload.
@@ -76,6 +87,8 @@ pub struct Stop {
 /// `SessionStart` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct SessionStart {
+    /// The session that started.
+    pub session_id: Option<String>,
     /// Why the session started.
     pub source: SessionSource,
 }
@@ -97,6 +110,28 @@ pub enum SessionSource {
     /// Any other source.
     #[serde(other)]
     Other,
+}
+
+/// Where a plugin's manifest sits under its root, the folder Claude Code
+/// names in `CLAUDE_PLUGIN_ROOT` for the plugin's hooks.
+pub const PLUGIN_MANIFEST: &str = ".claude-plugin/plugin.json";
+
+/// A plugin's `.claude-plugin/plugin.json`, as far as `jot` reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PluginManifest {
+    /// The plugin's version, when it declares one.
+    pub version: Option<String>,
+}
+
+impl PluginManifest {
+    /// Parse a plugin manifest.
+    ///
+    /// # Errors
+    ///
+    /// When the text is not a JSON object or `version` is not a string.
+    pub fn parse(text: &str) -> serde_json::Result<Self> {
+        serde_json::from_str(text)
+    }
 }
 
 /// A hook's JSON reply, as Claude Code reads it on stdout.
@@ -194,6 +229,8 @@ mod tests {
     const FIXTURE_PROMPT_ID: &str = "5040fff0-ae2c-4e21-a7dc-d1140ff1bfc9";
     /// The `session_id` of the mid-with-note expansion and the stop.
     const FIXTURE_SESSION: &str = "bb9ea4b7-b092-4c84-8211-f5f4c83e378e";
+    /// The `session_id` of the clear fixture: the fresh session.
+    const FIXTURE_CLEARED_SESSION: &str = "b7e328a0-1170-45a9-8afb-85703e72b91d";
 
     #[test]
     fn expansion_parses_command_and_arguments() {
@@ -241,12 +278,14 @@ mod tests {
         assert_eq!(
             Event::parse(SESSION_START_CLEAR).unwrap(),
             Event::SessionStart(SessionStart {
+                session_id: Some(FIXTURE_CLEARED_SESSION.to_owned()),
                 source: SessionSource::Clear
             })
         );
         assert_eq!(
             Event::parse(SESSION_START_STARTUP).unwrap(),
             Event::SessionStart(SessionStart {
+                session_id: Some(FIXTURE_SESSION.to_owned()),
                 source: SessionSource::Startup
             })
         );
@@ -254,9 +293,35 @@ mod tests {
         assert_eq!(
             Event::parse(future).unwrap(),
             Event::SessionStart(SessionStart {
+                session_id: None,
                 source: SessionSource::Other
             })
         );
+    }
+
+    #[test]
+    fn events_name_their_session() {
+        assert_eq!(
+            Event::parse(STOP).unwrap().session_id(),
+            Some(FIXTURE_SESSION)
+        );
+        assert_eq!(
+            Event::parse(SESSION_START_CLEAR).unwrap().session_id(),
+            Some(FIXTURE_CLEARED_SESSION)
+        );
+        assert_eq!(Event::Other.session_id(), None);
+    }
+
+    /// The plugin's own manifest, which Claude Code reads too.
+    const PLUGIN_JSON: &str = include_str!("../../../plugin/.claude-plugin/plugin.json");
+
+    #[test]
+    fn plugin_manifest_gives_its_version() {
+        let manifest = PluginManifest::parse(PLUGIN_JSON).unwrap();
+        assert_eq!(manifest.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        let versionless = PluginManifest::parse(r#"{"name":"jot"}"#).unwrap();
+        assert_eq!(versionless.version, None);
+        assert!(PluginManifest::parse(r#"{"version":1}"#).is_err());
     }
 
     #[test]

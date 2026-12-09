@@ -1,15 +1,18 @@
-//! The `jot` binary, and the composition root: it builds the store, the clock
-//! and the Claude Code pid from the process environment, wires them into a
-//! [`Jot`], runs the operation the command line names, and prints the result.
+//! The `jot` binary, and the composition root: it builds the store, the clock,
+//! the Claude Code pid and the plugin's version from the process environment,
+//! wires them into a [`Jot`], runs the operation the command line names, and
+//! prints the result.
 
 mod cli;
 
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use jot::{Clock, Jot};
+use jot_claude_hooks::{PLUGIN_MANIFEST, PluginManifest};
 use jot_store::Store;
 
 /// Environment variable that overrides the store root, for tests and trials.
@@ -18,6 +21,10 @@ const ROOT_ENV: &str = "JOT_DIR";
 /// Environment variable Claude Code sets for its hooks to the pid of the
 /// Claude Code process.
 const CLAUDE_PID_ENV: &str = "CLAUDE_PID";
+
+/// Environment variable Claude Code sets for a plugin's hooks to the
+/// plugin's folder.
+const PLUGIN_ROOT_ENV: &str = "CLAUDE_PLUGIN_ROOT";
 
 /// Compress a long Claude Code session into a short handoff brief.
 #[derive(Debug, Parser)]
@@ -69,7 +76,8 @@ fn main() -> Result<()> {
     let mut out = io::stdout().lock();
     match Cli::parse().command {
         Command::Hook => {
-            if let Some(output) = jot::run_hook(io::stdin().lock(), claude_pid(), build) {
+            let jot = || Ok(build()?.with_plugin_version(plugin_version()));
+            if let Some(output) = jot::run_hook(io::stdin().lock(), claude_pid(), jot) {
                 writeln!(out, "{output}")?;
             }
         }
@@ -103,6 +111,15 @@ fn store_root() -> Result<PathBuf> {
         .filter(|home| !home.is_empty())
         .context("HOME is not set, so the brief store has no place")?;
     Ok(Path::new(&home).join(".claude").join("jot"))
+}
+
+/// The version in the manifest of the plugin running this hook. `None` when
+/// the hook runs outside a plugin or the manifest cannot be read: the
+/// version check is a courtesy, never a reason for a hook to fail.
+fn plugin_version() -> Option<String> {
+    let root = std::env::var_os(PLUGIN_ROOT_ENV).filter(|root| !root.is_empty())?;
+    let text = fs::read_to_string(Path::new(&root).join(PLUGIN_MANIFEST)).ok()?;
+    PluginManifest::parse(&text).ok()?.version
 }
 
 /// The Claude Code process this hook runs for: `$CLAUDE_PID`, which Claude

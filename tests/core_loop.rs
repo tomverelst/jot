@@ -1,6 +1,7 @@
 //! The core loop through the `jot` binary, as Claude Code drives it: captured
 //! hook payloads on stdin, then the CLI over the same store. The store lives in
-//! a temporary `JOT_DIR` and `HOME`, so the real home is never touched.
+//! a temporary `JOT_DIR` and `HOME`, so the real home is never touched, and
+//! `CLAUDE_PLUGIN_ROOT` names a temporary plugin folder.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,11 +21,18 @@ const SESSION_START_CLEAR: &str =
 /// The Claude Code process the hooks claim to run under.
 const CLAUDE_PID: &str = "4242";
 
+/// The binary's version, which the plugin's should equal.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A plugin version older than any `jot` release.
+const OLDER_PLUGIN: &str = "0.0.1";
+
 struct Sandbox {
     _dir: tempfile::TempDir,
     store: PathBuf,
     home: PathBuf,
     project: PathBuf,
+    plugin: PathBuf,
 }
 
 impl Sandbox {
@@ -33,6 +41,7 @@ impl Sandbox {
         let store = dir.path().join("store");
         let home = dir.path().join("home");
         let project = dir.path().join("project");
+        let plugin = dir.path().join("plugin");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&project).unwrap();
         let project = project.canonicalize().unwrap();
@@ -41,7 +50,17 @@ impl Sandbox {
             store,
             home,
             project,
+            plugin,
         }
+    }
+
+    /// Give the plugin folder a manifest at `version`; without one, the hook
+    /// has no plugin version to compare.
+    fn plugin_at(&self, version: &str) {
+        let manifest = self.plugin.join(".claude-plugin");
+        std::fs::create_dir_all(&manifest).unwrap();
+        let json = json!({ "name": "jot", "version": version });
+        std::fs::write(manifest.join("plugin.json"), json.to_string()).unwrap();
     }
 
     fn jot(&self, args: &[&str], stdin: &str) -> Output {
@@ -51,6 +70,7 @@ impl Sandbox {
             .env("JOT_DIR", &self.store)
             .env("HOME", &self.home)
             .env("CLAUDE_PID", CLAUDE_PID)
+            .env("CLAUDE_PLUGIN_ROOT", &self.plugin)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -93,6 +113,35 @@ impl Sandbox {
 
 fn str_at<'a>(value: &'a Value, pointer: &str) -> &'a str {
     value.pointer(pointer).and_then(Value::as_str).unwrap()
+}
+
+#[test]
+fn a_plugin_at_another_version_is_reported_once_per_session() {
+    let sandbox = Sandbox::new();
+    sandbox.plugin_at(OLDER_PLUGIN);
+    let expected = format!(
+        "jot: the jot binary is {VERSION} but the plugin is {OLDER_PLUGIN}; they ship together. \
+         Update the plugin to {VERSION}: run `claude plugin marketplace update jot` and \
+         `claude plugin update jot@jot`, then restart Claude Code."
+    );
+
+    let first = sandbox.hook(STOP).unwrap();
+    assert_eq!(str_at(&first, "/systemMessage"), expected);
+    assert_eq!(sandbox.hook(STOP), None, "once per session");
+
+    let cleared = sandbox.hook(SESSION_START_CLEAR).unwrap();
+    assert_eq!(
+        str_at(&cleared, "/systemMessage"),
+        expected,
+        "the session after /clear is told again"
+    );
+}
+
+#[test]
+fn a_plugin_at_the_same_version_is_not_reported() {
+    let sandbox = Sandbox::new();
+    sandbox.plugin_at(VERSION);
+    assert_eq!(sandbox.hook(STOP), None);
 }
 
 #[test]

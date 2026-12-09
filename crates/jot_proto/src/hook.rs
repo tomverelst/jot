@@ -432,6 +432,7 @@ mod tests {
 
     fn clear() -> Event {
         Event::SessionStart(SessionStart {
+            session_id: Some(SESSION.to_owned()),
             source: SessionSource::Clear,
         })
     }
@@ -841,6 +842,7 @@ mod tests {
     #[test]
     fn session_start_other_than_clear_is_ignored() {
         let startup = Intent::from_event(Event::SessionStart(SessionStart {
+            session_id: Some(SESSION.to_owned()),
             source: SessionSource::Startup,
         }));
         assert_eq!(startup, Intent::Ignore);
