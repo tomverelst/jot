@@ -13,11 +13,35 @@ Linux and macOS only.
 `jot` is a Rust binary plus a Claude Code plugin.
 The plugin only wires the `/jot` skill and the hooks; every hook runs `jot hook`, so the binary must be on your `PATH`.
 
+Get the binary in one of two ways.
+
+Download a release: each [GitHub Release](https://github.com/tomverelst/jot/releases) has a `tar.gz` per platform (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`), a `SHA256SUMS` file, and build provenance attestations.
+
 ```sh
-cargo install --git https://github.com/tomverelst/jot jot
+target=aarch64-apple-darwin
+base=https://github.com/tomverelst/jot/releases/latest/download
+curl -fL --remote-name-all "$base/jot-$target.tar.gz" "$base/SHA256SUMS"
+shasum -a 256 --check --ignore-missing SHA256SUMS                  # sha256sum on Linux
+gh attestation verify "jot-$target.tar.gz" --repo tomverelst/jot   # optional
+tar -xzf "jot-$target.tar.gz"
+install "jot-$target/jot" ~/.local/bin/                            # any folder on your PATH
+```
+
+Or build it with Cargo, from `main` or, with `--tag v<version>`, at a release:
+
+```sh
+cargo install --locked --git https://github.com/tomverelst/jot jot
+```
+
+Then add the plugin:
+
+```sh
 claude plugin marketplace add tomverelst/jot
 claude plugin install jot@jot
 ```
+
+The binary and the plugin ship together, at the same version.
+When they differ, the first hook in each session says which versions it found and which to update; it never blocks anything.
 
 ## Use
 
@@ -61,3 +85,23 @@ Set `JOT_DIR` to keep them somewhere else.
 ## Development
 
 See [CLAUDE.md](CLAUDE.md) for the checks (`just pre-commit`, `just ci`) and [PLAN.md](PLAN.md) for what is planned.
+
+## Releasing
+
+1. On a branch, `just bump 0.2.0`: it sets the version in `Cargo.toml`, `plugin.json` and `Cargo.lock` together.
+2. Open a pull request and merge it once `CI` is green.
+3. Tag the merge commit on `main` and push the tag:
+
+   ```sh
+   git switch main && git pull
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+The tag runs the [release workflow](.github/workflows/release.yml).
+Its gate stops the release unless the tag matches both versions, the commit is on `main`, and `CI` passed on it.
+It then runs cargo-deny again, builds the four archives, writes `SHA256SUMS`, attests the archives, and creates the GitHub Release with generated notes.
+If the gate stops it, fix the cause and re-run the workflow; nothing polls.
+Tag soon after the merge: the plugin updates from `main`, so until the release exists its users are told to install a binary that is not there yet.
+
+To try the workflow without releasing, run it by hand from the Actions tab: the gate only reports, the archives are built, and nothing is attested or published.
