@@ -3,6 +3,7 @@
   "hooks": {
     "UserPromptExpansion": [
       {
+        "matcher": "^(jot:)?jot$",
         "hooks": [
           {
             "type": "command",

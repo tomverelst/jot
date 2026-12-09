@@ -33,13 +33,20 @@ CLI:
 jot/
 ├── Cargo.toml
 ├── src/
-│   ├── main.rs          # clap: meter, hook, ls, show, drop, install
-│   ├── hook.rs          # UserPromptExpansion, Stop, SessionStart
+│   ├── main.rs          # binary: clap, calls `Jot`, prints the result
+│   ├── cli.rs           # binary: the `jot ls` table
+│   ├── lib.rs           # library crate `jot`
+│   ├── jot.rs           # `Jot`: wires store, hook core and clock
+│   ├── hook.rs          # sans-io core: event + state + time -> plan
+│   ├── store.rs         # edge: ~/.claude/jot, keyed by worktree + claude pid
+│   ├── brief.rs         # brief, turn, waiting, listing; summary, age, expiry
+│   ├── clock.rs
+│   ├── level.rs
 │   ├── meter.rs
-│   ├── store.rs         # ~/.jot/briefs, keyed by worktree + claude pid
-│   ├── recall.rs        # transcript -> searchable text copy
-│   └── level.rs
+│   └── recall.rs        # transcript -> searchable text copy
 ├── tests/
+│   ├── core_loop.rs     # the binary's stdin/stdout contract
+│   ├── jot.rs           # the loop through the library
 │   └── fixtures/        # captured hook payloads (JSON)
 ├── .claude-plugin/
 │   └── marketplace.json # points at ./plugin
@@ -57,12 +64,13 @@ jot/
 
 ```
 
-The plugin is config only (skill and hook wiring). All logic lives in the binary, which must be on `PATH`.
+The plugin is config only (skill and hook wiring).
+All logic lives in the `jot` crate; the binary must be on `PATH`.
 
 ## Install
 
 ```sh
-cargo install --git https://github.com/tomverelst/jot
+cargo install --git https://github.com/tomverelst/jot jot
 claude plugin marketplace add tomverelst/jot
 claude plugin install jot@jot
 jot install   # optional, for the meter
@@ -70,14 +78,14 @@ jot install   # optional, for the meter
 
 ## v0.1: the core loop
 
-- [ ] Scaffold: Cargo crate, plugin folder, `marketplace.json`, xtask, Justfile, toolchain.toml, rustfmt, pedantic clippy
-- [ ] `/jot` skill: brief format (Core, Kept on request, level sections) and rules
-- [ ] `jot hook` on `UserPromptExpansion`: parse level and note, pass the size limit to the model
-- [ ] `jot hook` on `Stop`: save `last_assistant_message` as the brief
-- [ ] `jot hook` on `SessionStart` (`source: clear`): inject the brief as `additionalContext`
-- [ ] Store: `~/claude/jot/briefs`, keyed by worktree and Claude pid, 48h expiry
-- [ ] `/jot drop` and `/jot load <id>` handled in the hook, no model turn
-- [ ] CLI: `jot ls`, `jot show <id>`, `jot drop <id>`
+- [x] Scaffold: Cargo crate, plugin folder, `marketplace.json`, xtask, Justfile, toolchain.toml, rustfmt, pedantic clippy
+- [x] `/jot` skill: brief format (Core, Kept on request, level sections) and rules
+- [x] `jot hook` on `UserPromptExpansion`: parse level and note, pass the size limit to the model
+- [x] `jot hook` on `Stop`: save `last_assistant_message` as the brief
+- [x] `jot hook` on `SessionStart` (`source: clear`): inject the brief as `additionalContext`
+- [x] Store: `~/.claude/jot`, keyed by worktree and Claude pid, 48h expiry
+- [x] `/jot drop` and `/jot load <id>` handled in the hook, no model turn
+- [x] CLI: `jot ls`, `jot show <id>`, `jot drop <id>`
 
 ## v0.2: quality of life
 

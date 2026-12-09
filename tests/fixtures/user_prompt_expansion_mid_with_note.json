@@ -1,0 +1,13 @@
+{
+  "session_id": "bb9ea4b7-b092-4c84-8211-f5f4c83e378e",
+  "transcript_path": "/home/user/.claude/projects/-home-user-project/bb9ea4b7-b092-4c84-8211-f5f4c83e378e.jsonl",
+  "cwd": "/home/user/project",
+  "prompt_id": "5040fff0-ae2c-4e21-a7dc-d1140ff1bfc9",
+  "permission_mode": "auto",
+  "hook_event_name": "UserPromptExpansion",
+  "expansion_type": "slash_command",
+  "command_name": "jot:jot",
+  "command_args": "mid keep the exact error",
+  "command_source": "plugin",
+  "prompt": "/jot:jot mid keep the exact error"
+}

@@ -1,17 +1,13 @@
-//! `jot`: compress a long Claude Code session into a short handoff brief,
-//! `/clear`, and carry on in a fresh session.
-//!
-//! The Claude Code plugin in `plugin/` is config only; every hook it wires runs
-//! `jot hook`, and all logic lives in this binary.
+//! The `jot` binary: parses the command line, runs the [`Jot`] operation it
+//! names, and prints the result.
 
-mod hook;
-mod level;
-mod meter;
-mod recall;
-mod store;
+mod cli;
 
-use anyhow::{Result, bail};
+use std::io::{self, Write};
+
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use jot::Jot;
 
 /// Compress a long Claude Code session into a short handoff brief.
 #[derive(Debug, Parser)]
@@ -59,18 +55,35 @@ impl Command {
     }
 }
 
-fn run(cli: &Cli) -> Result<()> {
-    bail!("`jot {}` is not implemented yet", cli.command.name())
-}
-
 fn main() -> Result<()> {
-    run(&Cli::parse())
+    let mut out = io::stdout().lock();
+    match Cli::parse().command {
+        Command::Hook => {
+            if let Some(output) = jot::run_hook(io::stdin().lock(), Jot::from_env) {
+                writeln!(out, "{output}")?;
+            }
+        }
+        Command::Ls => {
+            let cwd = std::env::current_dir().context("reading the current folder")?;
+            cli::write_listing(&mut out, &Jot::from_env()?.list(&cwd)?)?;
+        }
+        Command::Show { id } => writeln!(out, "{}", Jot::from_env()?.show(&id)?.text)?,
+        Command::Drop { id } => {
+            Jot::from_env()?.discard(&id)?;
+            writeln!(out, "Dropped brief {id}.")?;
+        }
+        stub @ (Command::Meter | Command::Install | Command::Uninstall) => {
+            bail!("`jot {}` is not implemented yet", stub.name())
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use clap::CommandFactory;
+
+    use super::*;
 
     #[test]
     fn cli_definition_is_valid() {
@@ -91,12 +104,5 @@ mod tests {
             let cli = Cli::try_parse_from(args).unwrap();
             assert_eq!(cli.command.name(), args[1]);
         }
-    }
-
-    #[test]
-    fn stub_commands_report_not_implemented() {
-        let cli = Cli::try_parse_from(["jot", "ls"]).unwrap();
-        let err = run(&cli).unwrap_err();
-        assert_eq!(err.to_string(), "`jot ls` is not implemented yet");
     }
 }
