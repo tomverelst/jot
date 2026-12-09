@@ -70,7 +70,7 @@ All logic lives in the `jot` crate; the binary must be on `PATH`.
 ## Install
 
 ```sh
-cargo install --git https://github.com/tomverelst/jot
+cargo install --git https://github.com/tomverelst/jot jot
 claude plugin marketplace add tomverelst/jot
 claude plugin install jot@jot
 jot install   # optional, for the meter

@@ -14,7 +14,7 @@ Linux and macOS only.
 The plugin only wires the `/jot` skill and the hooks; every hook runs `jot hook`, so the binary must be on your `PATH`.
 
 ```sh
-cargo install --git https://github.com/tomverelst/jot
+cargo install --git https://github.com/tomverelst/jot jot
 claude plugin marketplace add tomverelst/jot
 claude plugin install jot@jot
 ```
