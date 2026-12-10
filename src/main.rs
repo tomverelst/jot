@@ -129,7 +129,13 @@ fn main() -> Result<()> {
             build()?.discard(&id)?;
             writeln!(out, "Dropped brief {id}.")?;
         }
-        stub @ (Command::Meter | Command::Install | Command::Uninstall) => {
+        Command::Meter => match jot::read_context_use(io::stdin().lock()) {
+            Ok(context) => cli::write_meter(&mut out, &context)?,
+            // An empty status line, with the reason in `claude --debug`: a
+            // status line never shows an error.
+            Err(err) => eprintln!("jot meter: {err:#}"),
+        },
+        stub @ (Command::Install | Command::Uninstall) => {
             bail!("`jot {}` is not implemented yet", stub.name())
         }
     }

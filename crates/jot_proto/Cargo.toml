@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 jot_claude_hooks.workspace = true
+jot_claude_transcript.workspace = true
 serde.workspace = true
 
 [lints]

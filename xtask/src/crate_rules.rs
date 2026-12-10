@@ -30,14 +30,15 @@ const BINARY: &str = "jot";
 /// dependency kind.
 const WORKSPACE_DEPS: &[(&str, &[&str])] = &[
     ("jot_claude_hooks", &[]),
-    ("jot_proto", &["jot_claude_hooks"]),
+    ("jot_claude_transcript", &[]),
+    ("jot_proto", &["jot_claude_hooks", "jot_claude_transcript"]),
     ("jot_store", &["jot_proto"]),
     (BINARY, &["jot_claude_hooks", "jot_proto", "jot_store"]),
     ("xtask", &[]),
 ];
 
 /// The crates that do no I/O.
-const PURE_CRATES: &[&str] = &["jot_claude_hooks", "jot_proto"];
+const PURE_CRATES: &[&str] = &["jot_claude_hooks", "jot_claude_transcript", "jot_proto"];
 
 /// The only dependencies from outside the workspace a pure crate may have, in
 /// any dependency kind.
@@ -310,6 +311,7 @@ mod tests {
     const ROOT_CLIPPY: &str = include_str!("../../clippy.toml");
     const PROTO_CLIPPY: &str = include_str!("../../crates/jot_proto/clippy.toml");
     const HOOKS_CLIPPY: &str = include_str!("../../crates/jot_claude_hooks/clippy.toml");
+    const TRANSCRIPT_CLIPPY: &str = include_str!("../../crates/jot_claude_transcript/clippy.toml");
 
     fn root() -> &'static Path {
         Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
@@ -425,6 +427,7 @@ mod tests {
         for (name, text) in [
             ("jot_proto", PROTO_CLIPPY),
             ("jot_claude_hooks", HOOKS_CLIPPY),
+            ("jot_claude_transcript", TRANSCRIPT_CLIPPY),
         ] {
             assert_eq!(
                 check_clippy_toml(name, text, ROOT_CLIPPY).unwrap(),

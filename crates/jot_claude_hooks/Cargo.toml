@@ -1,6 +1,6 @@
 [package]
 name = "jot_claude_hooks"
-description = "Claude Code hook payloads and replies as serde types"
+description = "Claude Code hook payloads and replies, and status line input, as serde types"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

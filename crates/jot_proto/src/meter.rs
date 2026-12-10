@@ -1,0 +1,168 @@
+//! `jot meter`: how full the context window is, for the status line.
+//!
+//! The status line's input says it directly, except before the first API
+//! response and right after `/compact`, when it holds no usage; then the
+//! transcript does. The caller reads the input, asks [`transcript_to_read`]
+//! whether to read the transcript too, and passes both to [`measure`].
+
+use std::path::Path;
+
+use jot_claude_hooks::StatusLineInput;
+
+/// The window assumed when the input does not give one: every current model
+/// has at least this many tokens.
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
+
+/// How full the context window is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextUse {
+    /// Tokens in the context.
+    pub tokens: u64,
+    /// The context window's size in tokens; never zero.
+    pub window: u64,
+}
+
+impl ContextUse {
+    /// [`Self::tokens`] as a whole percentage of [`Self::window`], rounded;
+    /// over 100 when the context overflows the window assumed.
+    #[must_use]
+    pub fn percent(&self) -> u64 {
+        self.share_of(100)
+    }
+
+    /// How many of `cells` a bar fills, rounded, at most `cells`.
+    #[must_use]
+    pub fn filled(&self, cells: u64) -> u64 {
+        self.share_of(cells).min(cells)
+    }
+
+    /// `whole * tokens / window`, rounded to the nearest integer.
+    fn share_of(&self, whole: u64) -> u64 {
+        let window = u128::from(self.window.max(1));
+        let share = (u128::from(self.tokens) * u128::from(whole) + window / 2) / window;
+        u64::try_from(share).unwrap_or(u64::MAX)
+    }
+}
+
+/// The transcript to read, when `input` does not say how full the context is.
+#[must_use]
+pub fn transcript_to_read(input: &StatusLineInput) -> Option<&Path> {
+    match input.context_tokens() {
+        Some(_) => None,
+        None => input.transcript_path.as_deref(),
+    }
+}
+
+/// How full the context window is: from `input`, else from `transcript` (the
+/// text of [`transcript_to_read`]), else empty. The window is the input's,
+/// else [`DEFAULT_CONTEXT_WINDOW`].
+#[must_use]
+pub fn measure(input: &StatusLineInput, transcript: Option<&str>) -> ContextUse {
+    let tokens = input
+        .context_tokens()
+        .or_else(|| transcript.and_then(jot_claude_transcript::context_tokens))
+        .unwrap_or(0);
+    let window = input
+        .context_window_size()
+        .filter(|&size| size > 0)
+        .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+    ContextUse { tokens, window }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use jot_claude_hooks::{ContextWindow, CurrentUsage};
+
+    use super::*;
+
+    const TRANSCRIPT_PATH: &str = "/projects/-work-a/session.jsonl";
+    /// Tokens the status line input reports.
+    const INPUT_TOKENS: u64 = 124_000;
+    /// Tokens the transcript's newest response sent.
+    const TRANSCRIPT_TOKENS: u64 = 5_305;
+    /// A transcript whose newest response sent [`TRANSCRIPT_TOKENS`].
+    const TRANSCRIPT: &str = r#"{"type":"assistant","message":{"usage":{"input_tokens":5,"cache_creation_input_tokens":1200,"cache_read_input_tokens":4100}}}"#;
+    const ONE_MILLION: u64 = 1_000_000;
+
+    fn input(tokens: Option<u64>, window: Option<u64>) -> StatusLineInput {
+        StatusLineInput {
+            transcript_path: Some(PathBuf::from(TRANSCRIPT_PATH)),
+            context_window: Some(ContextWindow {
+                context_window_size: window,
+                current_usage: tokens.map(|tokens| CurrentUsage {
+                    cache_read_input_tokens: tokens,
+                    ..CurrentUsage::default()
+                }),
+            }),
+        }
+    }
+
+    #[test]
+    fn the_inputs_usage_wins_and_needs_no_transcript() {
+        let input = input(Some(INPUT_TOKENS), Some(ONE_MILLION));
+        assert_eq!(transcript_to_read(&input), None);
+        assert_eq!(
+            measure(&input, Some(TRANSCRIPT)),
+            ContextUse {
+                tokens: INPUT_TOKENS,
+                window: ONE_MILLION
+            }
+        );
+    }
+
+    #[test]
+    fn without_usage_the_transcript_tells() {
+        let input = input(None, Some(ONE_MILLION));
+        assert_eq!(transcript_to_read(&input), Some(Path::new(TRANSCRIPT_PATH)));
+        assert_eq!(
+            measure(&input, Some(TRANSCRIPT)),
+            ContextUse {
+                tokens: TRANSCRIPT_TOKENS,
+                window: ONE_MILLION
+            }
+        );
+    }
+
+    #[test]
+    fn without_either_the_context_is_empty_in_the_default_window() {
+        let older = StatusLineInput::default();
+        assert_eq!(transcript_to_read(&older), None);
+        assert_eq!(
+            measure(&older, None),
+            ContextUse {
+                tokens: 0,
+                window: DEFAULT_CONTEXT_WINDOW
+            }
+        );
+        let zero_window = input(Some(INPUT_TOKENS), Some(0));
+        assert_eq!(measure(&zero_window, None).window, DEFAULT_CONTEXT_WINDOW);
+    }
+
+    #[test]
+    fn percent_and_bar_round_to_the_nearest() {
+        let window = 200_000;
+        let at = |tokens| ContextUse { tokens, window };
+        assert_eq!(at(0).percent(), 0);
+        assert_eq!(at(124_000).percent(), 62);
+        assert_eq!(at(124_000).filled(10), 6);
+        assert_eq!(at(131_000).filled(10), 7, "6.55 cells round up");
+        assert_eq!(at(window).percent(), 100);
+    }
+
+    #[test]
+    fn an_overflowing_context_fills_the_bar_and_passes_100_percent() {
+        let over = ContextUse {
+            tokens: 300_000,
+            window: DEFAULT_CONTEXT_WINDOW,
+        };
+        assert_eq!(over.percent(), 150);
+        assert_eq!(over.filled(10), 10);
+        let absurd = ContextUse {
+            tokens: u64::MAX,
+            window: 1,
+        };
+        assert_eq!(absurd.percent(), u64::MAX);
+    }
+}

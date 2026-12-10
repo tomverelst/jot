@@ -4,18 +4,23 @@
 //! The Claude Code plugin in `plugin/` is config only; every hook it wires runs
 //! `jot hook`. The work is split across crates:
 //!
-//! - `jot_claude_hooks`: Claude Code's hook payloads and replies.
+//! - `jot_claude_hooks`: Claude Code's hook payloads and replies, and its
+//!   status line input.
+//! - `jot_claude_transcript`: Claude Code's session transcripts.
 //! - `jot_proto`: every decision, sans-io: event or command in, plan out.
 //! - `jot_store`: the records as files.
 //! - this crate: the driver, [`Jot`], which feeds the store's records and
 //!   the [`Clock`]'s time to `jot_proto` and applies its plans; and the
-//!   binary, which builds a `Jot`, runs one command and prints the result.
+//!   binary, which builds a `Jot`, runs one command and prints the result;
+//!   and [`read_context_use`], which reads what `jot meter` shows.
 //!
 //! Errors are `anyhow` throughout: no caller branches on what went wrong. The
 //! binary prints them, and a hook turns them into a message for the user.
 
 mod clock;
 mod jot;
+mod meter;
 
 pub use crate::clock::Clock;
 pub use crate::jot::{Jot, run_hook};
+pub use crate::meter::read_context_use;

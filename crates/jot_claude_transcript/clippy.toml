@@ -1,0 +1,75 @@
+# This crate is sans-io: it parses transcript text the caller read into
+# values, and never touches files, the environment, processes, the network,
+# the clock or the terminal. Clippy reads the nearest clippy.toml only, so the
+# root file's settings are repeated here; keep the two in step (and the same
+# list in crates/jot_proto/clippy.toml and crates/jot_claude_hooks/clippy.toml).
+
+# Tests may unwrap, expect, panic and index (see the root clippy.toml).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+disallowed-methods = [
+    { path = "std::fs::canonicalize", reason = "sans-io: no file access" },
+    { path = "std::fs::copy", reason = "sans-io: no file access" },
+    { path = "std::fs::create_dir", reason = "sans-io: no file access" },
+    { path = "std::fs::create_dir_all", reason = "sans-io: no file access" },
+    { path = "std::fs::exists", reason = "sans-io: no file access" },
+    { path = "std::fs::metadata", reason = "sans-io: no file access" },
+    { path = "std::fs::read", reason = "sans-io: no file access" },
+    { path = "std::fs::read_dir", reason = "sans-io: no file access" },
+    { path = "std::fs::read_to_string", reason = "sans-io: no file access" },
+    { path = "std::fs::remove_dir", reason = "sans-io: no file access" },
+    { path = "std::fs::remove_dir_all", reason = "sans-io: no file access" },
+    { path = "std::fs::remove_file", reason = "sans-io: no file access" },
+    { path = "std::fs::rename", reason = "sans-io: no file access" },
+    { path = "std::fs::write", reason = "sans-io: no file access" },
+    { path = "std::path::Path::canonicalize", reason = "sans-io: no file access" },
+    { path = "std::path::Path::exists", reason = "sans-io: no file access" },
+    { path = "std::path::Path::is_dir", reason = "sans-io: no file access" },
+    { path = "std::path::Path::is_file", reason = "sans-io: no file access" },
+    { path = "std::path::Path::metadata", reason = "sans-io: no file access" },
+    { path = "std::path::Path::read_dir", reason = "sans-io: no file access" },
+    { path = "std::path::Path::try_exists", reason = "sans-io: no file access" },
+    { path = "std::env::args", reason = "sans-io: no environment access" },
+    { path = "std::env::args_os", reason = "sans-io: no environment access" },
+    { path = "std::env::current_dir", reason = "sans-io: no environment access" },
+    { path = "std::env::home_dir", reason = "sans-io: no environment access" },
+    { path = "std::env::set_current_dir", reason = "sans-io: no environment access" },
+    { path = "std::env::temp_dir", reason = "sans-io: no environment access" },
+    { path = "std::env::var", reason = "sans-io: no environment access" },
+    { path = "std::env::var_os", reason = "sans-io: no environment access" },
+    { path = "std::env::vars", reason = "sans-io: no environment access" },
+    { path = "std::env::vars_os", reason = "sans-io: no environment access" },
+    { path = "std::process::abort", reason = "sans-io: no process control" },
+    { path = "std::process::exit", reason = "sans-io: no process control" },
+    { path = "std::process::id", reason = "sans-io: no process access" },
+    { path = "std::os::unix::process::parent_id", reason = "sans-io: no process access" },
+    { path = "std::time::SystemTime::now", reason = "sans-io: the caller passes the time" },
+    { path = "std::time::Instant::now", reason = "sans-io: the caller passes the time" },
+    { path = "std::io::stdin", reason = "sans-io: no terminal access" },
+    { path = "std::io::stdout", reason = "sans-io: no terminal access" },
+    { path = "std::io::stderr", reason = "sans-io: no terminal access" },
+]
+
+disallowed-types = [
+    { path = "std::fs::File", reason = "sans-io: no file access" },
+    { path = "std::fs::OpenOptions", reason = "sans-io: no file access" },
+    { path = "std::fs::ReadDir", reason = "sans-io: no file access" },
+    { path = "std::process::Command", reason = "sans-io: no processes" },
+    { path = "std::process::Child", reason = "sans-io: no processes" },
+    { path = "std::net::TcpListener", reason = "sans-io: no network" },
+    { path = "std::net::TcpStream", reason = "sans-io: no network" },
+    { path = "std::net::UdpSocket", reason = "sans-io: no network" },
+    { path = "std::io::Stdin", reason = "sans-io: no terminal access" },
+    { path = "std::io::Stdout", reason = "sans-io: no terminal access" },
+    { path = "std::io::Stderr", reason = "sans-io: no terminal access" },
+]
+
+disallowed-macros = [
+    { path = "std::print", reason = "sans-io: return the text, the binary prints it" },
+    { path = "std::println", reason = "sans-io: return the text, the binary prints it" },
+    { path = "std::eprint", reason = "sans-io: return the text, the binary prints it" },
+    { path = "std::eprintln", reason = "sans-io: return the text, the binary prints it" },
+]

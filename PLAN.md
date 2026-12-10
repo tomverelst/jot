@@ -36,14 +36,18 @@ jot/
 │   ├── main.rs              # composition root: store, clock and pid from the environment; one command; print
 │   ├── jot.rs               # `Jot`, the driver: read every record, plan, apply, return the output
 │   ├── clock.rs
-│   ├── cli.rs               # the `jot ls` table
+│   ├── meter.rs             # `jot meter`: read the status line input, and the transcript when needed
+│   ├── cli.rs               # the `jot ls` table and the `jot meter` line
 │   └── lib.rs
 ├── tests/
 │   ├── core_loop.rs         # the binary's stdin/stdout contract
-│   └── jot.rs               # the loop through the driver, over a temporary store
+│   ├── jot.rs               # the loop through the driver, over a temporary store
+│   └── meter.rs             # `jot meter` through the binary
 ├── crates/
-│   ├── jot_claude_hooks/    # Claude Code's hook payloads and replies as serde types; knows nothing of jot
-│   │   └── tests/fixtures/  # captured hook payloads (JSON)
+│   ├── jot_claude_hooks/    # Claude Code's hook payloads and replies, and status line input, as serde types; knows nothing of jot
+│   │   └── tests/fixtures/  # captured hook payloads and status line input (JSON)
+│   ├── jot_claude_transcript/ # Claude Code's session transcripts (JSONL) as serde types; knows nothing of jot
+│   │   └── tests/fixtures/  # a redacted, hand-written transcript
 │   ├── jot_proto/           # sans-io: every decision, from event or command to a plan of effects
 │   └── jot_store/           # the file adapter: records under the store root, by kind and id
 ├── .claude-plugin/
@@ -61,18 +65,17 @@ jot/
 └── Justfile
 ```
 
-Dependencies point one way: `jot` uses all three crates, `jot_store` uses `jot_proto` for the record types, and `jot_proto` uses `jot_claude_hooks`.
-Planned: `jot_claude_transcript`, the transcript as typed values, for the v0.2 meter and recall.
+Dependencies point one way: `jot` uses `jot_claude_hooks`, `jot_proto` and `jot_store`, `jot_store` uses `jot_proto` for the record types, and `jot_proto` uses `jot_claude_hooks` and `jot_claude_transcript`.
 
 The plugin is config only (skill and hook wiring).
 All logic lives in the Rust crates; the `jot` binary must be on `PATH`.
 
 ### Sans-io
 
-`jot_proto` and `jot_claude_hooks` do no I/O: no files, environment, processes, network, clock or terminal.
+`jot_proto`, `jot_claude_hooks` and `jot_claude_transcript` do no I/O: no files, environment, processes, network, clock or terminal.
 `jot_proto` takes what was read and the time as values, and returns a plan: the effects to apply and the output to print.
 Only the root package and `jot_store` touch the outside world.
-Each of the two pure crates has a `clippy.toml` that disallows the I/O APIs, so a call to one fails `just clippy`.
+Each of the pure crates has a `clippy.toml` that disallows the I/O APIs, so a call to one fails `just clippy`.
 `just crate-rules` checks the rest from `cargo metadata`: dependencies point one way, the pure crates use only `serde`, `serde_json` and `anyhow` from outside, no async runtime is in the graph, the disallow lists keep their entries, and package names start with `jot` and use underscores.
 Clippy reads only the nearest `clippy.toml`, so those files repeat the root one's settings.
 The code is blocking `std`; there is no async runtime.
@@ -102,10 +105,23 @@ jot install   # optional, for the meter
 
 ## v0.2: quality of life
 
-- [ ] `jot meter`: context size and bar in the status line
+- [x] `jot meter`: context size and bar in the status line
 - [ ] `jot install`: add `jot meter` to `statusLine` (check first whether a plugin can set it)
 - [ ] Recall: text copy of the transcript plus a read-only permission, so the next session can grep it
 - [ ] Pick up a waiting brief on a fresh `claude` start in the same folder
+
+### `jot meter`
+
+Claude Code runs a `statusLine` command with JSON on stdin, after each assistant message and after `/compact`.
+`jot meter` reads `context_window.current_usage` from it: the input tokens of the newest API response (`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`), against `context_window_size`.
+That usage is `null` before the first response and `null` or zeros right after `/compact`; only then does `jot meter` read `transcript_path`, through `jot_claude_transcript::context_tokens`.
+That takes the newest main-conversation `assistant` line with input tokens, or a newer `compact_boundary`'s `postTokens`, and skips subagent lines, synthetic API errors and lines it cannot parse.
+The window is 200k when the input gives none, as in releases before `context_window`.
+One API response may span several `assistant` lines with the same `message.id`, each with the same `usage`, so usage is never summed across lines.
+
+The line is a 10-cell bar, the percentage of the window and the tokens, e.g. `██████░░░░ 62% 124k/200k`.
+The bar is green, yellow from 50% (time to `/jot`) and red from 80% (compaction is near).
+On an error `jot meter` prints nothing to stdout, the reason to stderr (`claude --debug` shows it) and exits 0, so the status line goes blank instead of showing a backtrace.
 
 ## Backlog
 

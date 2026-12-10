@@ -74,6 +74,26 @@ From a shell:
 | `jot ls` | The briefs written in this folder, newest first; `*` marks one waiting for a `/clear` |
 | `jot show <id>` | Print a brief |
 | `jot drop <id>` | Delete a brief |
+| `jot meter` | The status line: how full the context window is |
+
+## Status line
+
+`jot meter` shows how full the context window is, so you can see when to `/jot`:
+
+```
+██████░░░░ 62% 124k/200k
+```
+
+The bar is green, yellow from 50% and red from 80%, where compaction is near.
+To show it, set it as the status line in `~/.claude/settings.json`:
+
+```json
+{
+  "statusLine": { "type": "command", "command": "jot meter" }
+}
+```
+
+It reads the token counts Claude Code passes the status line, and the session's transcript when those are missing, as right after `/compact`.
 
 ## Where briefs live
 
