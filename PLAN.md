@@ -33,9 +33,10 @@ CLI:
 jot/
 ├── Cargo.toml                 # workspace, and the `jot` package
 ├── src/                       # `jot`: the driver and the binary
-│   ├── main.rs                # composition root: store, clock and pid from the environment; one command; print
+│   ├── main.rs                # composition root: store, clock, and the Claude pid and its start time from the environment; one command; print
 │   ├── jot.rs                 # `Jot`, the driver: read every record, plan, apply, return the output
 │   ├── clock.rs
+│   ├── process.rs             # `ClaudeProcess`: the Claude pid and when it started (`/proc` on Linux, `proc_pidinfo` on macOS)
 │   ├── meter.rs               # `jot meter`: read the status line input, and the transcript when needed
 │   ├── cli.rs                 # the `jot ls` table and the `jot meter` line
 │   └── lib.rs
@@ -98,7 +99,7 @@ jot install   # optional, for the meter
 - [x] `jot hook` on `UserPromptExpansion`: parse level and note, pass the size limit to the model
 - [x] `jot hook` on `Stop`: save `last_assistant_message` as the brief
 - [x] `jot hook` on `SessionStart` (`source: clear`): inject the brief as `additionalContext`
-- [x] Store: `~/.claude/jot`, briefs keyed by id; pending turns, waiting pointers and version warnings keyed by Claude pid; 48h expiry (see `crates/jot_proto/src/record.rs`)
+- [x] Store: `~/.claude/jot`, briefs keyed by id; pending turns, waiting pointers and version warnings keyed by Claude pid; a waiting pointer also holds the Claude process's start time, so a later process that gets the same pid does not load it; 48h expiry (see `crates/jot_proto/src/record.rs`)
 - [x] Store root: `$JOT_DIR`, else `$CLAUDE_CONFIG_DIR/jot`, else `$HOME/.claude/jot`; the order is wired in `src/main.rs` as `jot_proto::dirs` candidates
 - [x] `/jot drop` and `/jot load <id>` handled in the hook, no model turn
 - [x] CLI: `jot ls`, `jot show <id>`, `jot drop <id>`

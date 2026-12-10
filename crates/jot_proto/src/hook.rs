@@ -10,7 +10,9 @@
 //!
 //! The lifecycle from `/jot` through `Stop` to `/clear`, the records each step writes, reads and deletes, and when they expire and are pruned are described once, in [`crate::record`].
 //!
-//! [`Intent::plan`] turns an intent, every [`Records`] in the store and the run's [`Inputs`] (pid, time, versions) into a [`Plan`]: the [`Effect`]s for the caller to apply, in order, and the [`Output`] to print.
+//! [`Intent::plan`] turns an intent, every [`Records`] in the store and the run's [`Inputs`] (pid and start time, time, versions) into a [`Plan`]: the [`Effect`]s for the caller to apply, in order, and the [`Output`] to print.
+//! A waiting pointer belongs to this process only when its start time is this process's: the operating system reuses pids, and a pointer an earlier process with the same pid left is never loaded or dropped.
+//! When this process's start time cannot be read, no pointer can be proven to be its own: `/clear` loads nothing, the `Stop` saves the brief without pointing `/clear` at it, `/jot load` sets nothing and `/jot drop` drops nothing, and each says why.
 //! A plan can end with the warning that the binary and the plugin differ (see [`crate::version`]).
 
 use std::path::PathBuf;
@@ -19,7 +21,7 @@ use jot_claude_hooks::{
     Event, Expansion, Output, SESSION_START, SessionSource, USER_PROMPT_EXPANSION,
 };
 
-use crate::brief::{Brief, BriefId, Turn, Waiting, is_expired};
+use crate::brief::{Brief, BriefId, StartTime, Turn, Waiting, is_expired};
 use crate::level::Level;
 use crate::record::{Effect, Key, Records};
 use crate::request::{COMMAND_NAMES, Request, brief_instructions};
@@ -28,6 +30,11 @@ use crate::version::warn_once;
 /// Shown when the expansion carries no `prompt_id` to match its `Stop` by.
 const NO_PROMPT_ID: &str = "jot: this Claude Code sends no prompt_id with /jot, so the brief \
      cannot be told apart from other turns and will not be saved.";
+
+/// Why a plan cannot tell this process's waiting pointer from one an
+/// earlier process with the same pid left.
+const UNKNOWN_START: &str = "jot could not read when this Claude Code process started, so it \
+     cannot tell this process from an earlier one with the same pid";
 
 /// What an event asks `jot` to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +94,9 @@ pub enum Intent {
 pub struct Inputs<'a> {
     /// The Claude Code process the hook runs for.
     pub pid: u32,
+    /// When process `pid` started, or `None` when it could not be read; then
+    /// no waiting pointer is set, loaded or dropped.
+    pub process_started: Option<StartTime>,
     /// The current time, in seconds since the Unix epoch.
     pub now: u64,
     /// Nanoseconds into the current second: entropy for a new brief's id.
@@ -222,11 +232,15 @@ impl Intent {
                     output: Some(output),
                 }
             }
-            Self::Drop { .. } => match records.live_waiting(pid, now) {
-                Some(waiting) => drop_waiting(records, &waiting.id, pid, now),
-                None => blocked("jot: no brief is waiting; the next /clear is a normal clear."),
+            Self::Drop { .. } => match own_waiting(records, inputs) {
+                Ok(Some(waiting)) => drop_waiting(records, &waiting.id, pid, now),
+                Ok(None) => blocked("jot: no brief is waiting; the next /clear is a normal clear."),
+                Err(StartTimeUnknown) => blocked(&format!(
+                    "jot: could not drop the waiting brief: {UNKNOWN_START}. `jot drop <id>` \
+                     drops a brief by id."
+                )),
             },
-            Self::Load { id, .. } => load(id, records, pid, now),
+            Self::Load { id, .. } => load(id, records, inputs),
             Self::LoadWithoutId { .. } => {
                 blocked("jot: say which brief, as in `/jot load <id>`; `jot ls` lists them.")
             }
@@ -241,7 +255,7 @@ impl Intent {
                 message.as_deref(),
                 inputs,
             ),
-            Self::LoadAfterClear { .. } => load_after_clear(records, pid, now),
+            Self::LoadAfterClear { .. } => load_after_clear(records, inputs),
         }
     }
 
@@ -263,6 +277,34 @@ impl Intent {
     }
 }
 
+/// A live waiting pointer for this pid that this process's start time is
+/// unknown for, so it may be an earlier process's.
+struct StartTimeUnknown;
+
+/// This process's live waiting pointer: `None` when there is none, or when
+/// an earlier process with the same pid set it.
+///
+/// # Errors
+///
+/// [`StartTimeUnknown`] when there is a live pointer for the pid but this process's
+/// start time could not be read.
+fn own_waiting<'r>(
+    records: &'r Records,
+    inputs: Inputs<'_>,
+) -> Result<Option<&'r Waiting>, StartTimeUnknown> {
+    let Inputs {
+        pid,
+        process_started,
+        now,
+        ..
+    } = inputs;
+    match process_started {
+        Some(started) => Ok(records.own_waiting(pid, started, now)),
+        None if records.live_waiting(pid, now).is_some() => Err(StartTimeUnknown),
+        None => Ok(None),
+    }
+}
+
 /// No effects; the prompt is blocked with `reason`.
 fn blocked(reason: &str) -> Plan {
     Plan {
@@ -276,8 +318,15 @@ fn could_not_load(id: &str, err: &dyn std::fmt::Display) -> Output {
     Output::block(format!("jot: could not load brief `{id}`: {err:#}"))
 }
 
-/// `/jot load <id>`: a valid, unexpired brief becomes the waiting one.
-fn load(typed: &str, records: &Records, pid: u32, now: u64) -> Plan {
+/// `/jot load <id>`: a valid, unexpired brief becomes the waiting one, when
+/// this process's start time is known to set the pointer with.
+fn load(typed: &str, records: &Records, inputs: Inputs<'_>) -> Plan {
+    let Inputs {
+        pid,
+        process_started,
+        now,
+        ..
+    } = inputs;
     let id = match typed.parse::<BriefId>() {
         Ok(id) => id,
         Err(err) => {
@@ -286,6 +335,12 @@ fn load(typed: &str, records: &Records, pid: u32, now: u64) -> Plan {
                 output: Some(could_not_load(typed, &err)),
             };
         }
+    };
+    let Some(process_started) = process_started else {
+        return Plan {
+            effects: Vec::new(),
+            output: Some(could_not_load(typed, &UNKNOWN_START)),
+        };
     };
     match records.live_brief(&id, now) {
         Some(brief) => Plan {
@@ -297,7 +352,11 @@ fn load(typed: &str, records: &Records, pid: u32, now: u64) -> Plan {
             ))),
             effects: vec![Effect::SetWaiting {
                 pid,
-                waiting: Waiting { id, created: now },
+                waiting: Waiting {
+                    id,
+                    process_started,
+                    created: now,
+                },
             }],
         },
         None => blocked(&format!(
@@ -344,7 +403,11 @@ fn finish(
     inputs: Inputs<'_>,
 ) -> Plan {
     let Inputs {
-        pid, now, nanos, ..
+        pid,
+        process_started,
+        now,
+        nanos,
+        ..
     } = inputs;
     let turn = match records.pending(pid) {
         None => return Plan::default(),
@@ -381,22 +444,32 @@ fn finish(
             )),
         };
     };
-    let output = Output::message(format!(
-        "jot: saved brief {id}. /clear to continue from it in a fresh session, or /jot drop \
-         to discard it."
-    ));
-    let waiting = Waiting {
-        id: id.clone(),
-        created: now,
-    };
     let brief = Brief {
-        id,
+        id: id.clone(),
         worktree: turn.worktree.clone(),
         pid,
         session_id: session_id.to_owned(),
         level: turn.level,
         created: now,
         text: text.to_owned(),
+    };
+    let Some(process_started) = process_started else {
+        return Plan {
+            effects: vec![finish_turn, Effect::SaveBrief(brief)],
+            output: Some(Output::message(format!(
+                "jot: saved brief {id}, but /clear will not load it: {UNKNOWN_START}. \
+                 `jot show {id}` prints it."
+            ))),
+        };
+    };
+    let output = Output::message(format!(
+        "jot: saved brief {id}. /clear to continue from it in a fresh session, or /jot drop \
+         to discard it."
+    ));
+    let waiting = Waiting {
+        id,
+        process_started,
+        created: now,
     };
     Plan {
         effects: vec![
@@ -409,10 +482,32 @@ fn finish(
 }
 
 /// `/clear`: the waiting pointer goes, so one `/clear` loads the brief once;
-/// the brief itself stays for `jot ls`.
-fn load_after_clear(records: &Records, pid: u32, now: u64) -> Plan {
-    let Some(waiting) = records.live_waiting(pid, now) else {
+/// the brief itself stays for `jot ls`. A pointer an earlier process with
+/// the same pid left goes too, unloaded; when this process's start time is
+/// unknown, so does any pointer, and the user is told.
+fn load_after_clear(records: &Records, inputs: Inputs<'_>) -> Plan {
+    let Inputs { pid, now, .. } = inputs;
+    let Some(pointer) = records.live_waiting(pid, now) else {
         return Plan::default();
+    };
+    let clear_pointer = vec![Effect::Remove(Key::Waiting(pid))];
+    let waiting = match own_waiting(records, inputs) {
+        Ok(Some(waiting)) => waiting,
+        Ok(None) => {
+            return Plan {
+                effects: clear_pointer,
+                output: None,
+            };
+        }
+        Err(StartTimeUnknown) => {
+            return Plan {
+                effects: clear_pointer,
+                output: Some(Output::message(format!(
+                    "jot: brief {id} was not loaded: {UNKNOWN_START}. `jot show {id}` prints it.",
+                    id = pointer.id
+                ))),
+            };
+        }
     };
     let output = records.live_brief(&waiting.id, now).map(|brief| {
         let context = format!(
@@ -432,7 +527,7 @@ fn load_after_clear(records: &Records, pid: u32, now: u64) -> Plan {
         }
     });
     Plan {
-        effects: vec![Effect::Remove(Key::Waiting(pid))],
+        effects: clear_pointer,
         output,
     }
 }
@@ -452,6 +547,10 @@ mod tests {
     const BRIEF_TEXT: &str = "BRIEF mid keep the exact error";
     const PID: u32 = 4242;
     const OTHER_PID: u32 = 4343;
+    /// When process `PID` started.
+    const STARTED: StartTime = StartTime::new(1_700_000_000_000_000);
+    /// When an earlier process that had pid `PID` started.
+    const EARLIER_STARTED: StartTime = StartTime::new(1_600_000_000_000_000);
     const NOW: u64 = 1_800_000_000;
     const NANOS: u32 = 0;
     const OLDER_BRIEF_ID: &str = "old123";
@@ -516,11 +615,12 @@ mod tests {
     /// The version of both the binary and the plugin in `inputs()`.
     const VERSION: &str = "0.1.0";
 
-    /// A run in process `PID` at `NOW`, in `SESSION`, with the binary and
-    /// the plugin at the same version.
+    /// A run in process `PID`, started at `STARTED`, at `NOW`, in `SESSION`,
+    /// with the binary and the plugin at the same version.
     fn inputs() -> Inputs<'static> {
         Inputs {
             pid: PID,
+            process_started: Some(STARTED),
             now: NOW,
             nanos: NANOS,
             binary_version: VERSION,
@@ -540,10 +640,28 @@ mod tests {
         }
     }
 
+    /// A pointer process `PID` set to `id_text` at `NOW`.
     fn waiting(id_text: &str) -> Waiting {
         Waiting {
             id: id(id_text),
+            process_started: STARTED,
             created: NOW,
+        }
+    }
+
+    /// `inputs()` in a process whose start time could not be read.
+    fn start_unknown() -> Inputs<'static> {
+        Inputs {
+            process_started: None,
+            ..inputs()
+        }
+    }
+
+    /// A pointer to `id_text` an earlier process with pid `PID` left.
+    fn earlier_process_waiting(id_text: &str) -> Waiting {
+        Waiting {
+            process_started: EARLIER_STARTED,
+            ..waiting(id_text)
         }
     }
 
@@ -645,6 +763,7 @@ mod tests {
                     pid: PID,
                     waiting: Waiting {
                         id: new_id(),
+                        process_started: STARTED,
                         created: NOW
                     }
                 },
@@ -818,6 +937,64 @@ mod tests {
             output.system_message,
             Some(format!(
                 "jot: loaded brief {OLDER_BRIEF_ID} into this session."
+            ))
+        );
+    }
+
+    #[test]
+    fn clear_skips_and_removes_a_pointer_an_earlier_process_with_the_pid_left() {
+        let records = waiting_on(
+            earlier_process_waiting(OLDER_BRIEF_ID),
+            vec![brief(OLDER_BRIEF_ID, NOW)],
+        );
+        assert_eq!(
+            Intent::from_event(clear()).plan(&records, inputs()),
+            Plan {
+                effects: vec![Effect::Remove(Key::Waiting(PID))],
+                output: None,
+            },
+            "a normal clear: the brief is another session's"
+        );
+    }
+
+    #[test]
+    fn clear_with_its_start_time_unknown_loads_nothing_and_says_why() {
+        let records = waiting_on(waiting(OLDER_BRIEF_ID), vec![brief(OLDER_BRIEF_ID, NOW)]);
+        let plan = Intent::from_event(clear()).plan(&records, start_unknown());
+        assert_eq!(plan.effects, [Effect::Remove(Key::Waiting(PID))]);
+        let output = plan.output.unwrap();
+        assert_eq!(output.hook_specific_output, None, "no brief goes in");
+        assert_eq!(
+            output.system_message,
+            Some(format!(
+                "jot: brief {OLDER_BRIEF_ID} was not loaded: {UNKNOWN_START}. `jot show \
+                 {OLDER_BRIEF_ID}` prints it."
+            ))
+        );
+        assert_eq!(
+            Intent::from_event(clear()).plan(&Records::default(), start_unknown()),
+            Plan::default(),
+            "with nothing waiting, nothing to say"
+        );
+    }
+
+    #[test]
+    fn stop_with_its_start_time_unknown_saves_the_brief_but_sets_no_pointer() {
+        let plan = Intent::from_event(Event::Stop(stop())).plan(&pending(turn()), start_unknown());
+        let saved = Brief {
+            id: new_id(),
+            ..brief(OLDER_BRIEF_ID, NOW)
+        };
+        assert_eq!(
+            plan.effects,
+            [Effect::Remove(Key::Pending(PID)), Effect::SaveBrief(saved)]
+        );
+        assert_eq!(
+            plan.output.unwrap().system_message,
+            Some(format!(
+                "jot: saved brief {id}, but /clear will not load it: {UNKNOWN_START}. `jot show \
+                 {id}` prints it.",
+                id = new_id()
             ))
         );
     }
@@ -1005,6 +1182,47 @@ mod tests {
                 ))),
             );
         }
+    }
+
+    #[test]
+    fn drop_leaves_the_brief_an_earlier_process_with_the_pid_waited_on() {
+        let records = waiting_on(
+            earlier_process_waiting(OLDER_BRIEF_ID),
+            vec![brief(OLDER_BRIEF_ID, NOW)],
+        );
+        let plan = Intent::from_event(Event::UserPromptExpansion(expansion("drop")))
+            .plan(&records, inputs());
+        assert_eq!(plan.effects, []);
+        assert_eq!(
+            plan.output,
+            Some(Output::block(
+                "jot: no brief is waiting; the next /clear is a normal clear."
+            ))
+        );
+    }
+
+    #[test]
+    fn drop_and_load_with_the_start_time_unknown_change_nothing_and_say_why() {
+        let records = waiting_on(waiting(OLDER_BRIEF_ID), vec![brief(OLDER_BRIEF_ID, NOW)]);
+        let drop = Intent::from_event(Event::UserPromptExpansion(expansion("drop")))
+            .plan(&records, start_unknown());
+        assert_eq!(drop.effects, []);
+        assert_eq!(
+            drop.output,
+            Some(Output::block(format!(
+                "jot: could not drop the waiting brief: {UNKNOWN_START}. `jot drop <id>` drops \
+                 a brief by id."
+            )))
+        );
+        let load = Intent::from_event(Event::UserPromptExpansion(expansion(&format!(
+            "load {OLDER_BRIEF_ID}"
+        ))))
+        .plan(&records, start_unknown());
+        assert_eq!(load.effects, []);
+        assert_eq!(
+            load.output,
+            Some(could_not_load(OLDER_BRIEF_ID, &UNKNOWN_START))
+        );
     }
 
     #[test]

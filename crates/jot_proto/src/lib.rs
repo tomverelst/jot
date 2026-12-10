@@ -10,8 +10,9 @@
 //!
 //! A hook run, from the caller's side: read every record in the store into
 //! [`Records`] (everything expires within two days, so there are few), call
-//! [`Intent::plan`] with the pid, the time and some entropy in [`Inputs`],
-//! apply the plan's [`Effect`]s in order and print its output. On an error
+//! [`Intent::plan`] with the pid and start time of the Claude Code process,
+//! the time and some entropy in [`Inputs`], apply the plan's [`Effect`]s in
+//! order and print its output. On an error
 //! reading or applying, print what [`Intent::failure`] returns. The `jot ls`,
 //! `jot show` and `jot drop` commands in [`command`] take the records too.
 //! [`Inputs`] also carry the binary's and the plugin's versions: the plan
@@ -30,7 +31,7 @@ mod record;
 mod request;
 mod version;
 
-pub use crate::brief::{Age, Brief, BriefId, InvalidId, Turn, Waiting};
+pub use crate::brief::{Age, Brief, BriefId, InvalidId, StartTime, Turn, Waiting};
 pub use crate::hook::{Inputs, Intent, Plan};
 pub use crate::level::{Level, NotALevel};
 pub use crate::record::{Effect, Key, Kind, Record, Records, Stored};

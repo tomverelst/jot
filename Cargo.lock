@@ -192,6 +192,7 @@ dependencies = [
  "jot_claude_hooks",
  "jot_proto",
  "jot_store",
+ "libc",
  "serde_json",
  "tempfile",
 ]

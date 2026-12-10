@@ -12,7 +12,8 @@
 //! - this crate: the driver, [`Jot`], which feeds the store's records and
 //!   the [`Clock`]'s time to `jot_proto` and applies its plans; and the
 //!   binary, which builds a `Jot`, runs one command and prints the result;
-//!   and [`read_context_use`], which reads what `jot meter` shows.
+//!   [`ClaudeProcess`], the pid and start time a hook runs for; and
+//!   [`read_context_use`], which reads what `jot meter` shows.
 //!
 //! Errors are `anyhow` throughout: no caller branches on what went wrong. The
 //! binary prints them, and a hook turns them into a message for the user.
@@ -20,7 +21,9 @@
 mod clock;
 mod jot;
 mod meter;
+mod process;
 
 pub use crate::clock::Clock;
 pub use crate::jot::{Jot, run_hook};
 pub use crate::meter::read_context_use;
+pub use crate::process::ClaudeProcess;

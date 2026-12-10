@@ -1,4 +1,4 @@
-//! Three of the records `jot` keeps (briefs, `/jot` turns in flight, waiting pointers), brief ids, the rule that expires all four kinds of record, and the summary and age a brief is shown with.
+//! Three of the records `jot` keeps (briefs, `/jot` turns in flight, waiting pointers), brief ids, the start time that tells a process from a later one with the same pid, the rule that expires all four kinds of record, and the summary and age a brief is shown with.
 //!
 //! The fourth record, the version warning, is in [`crate::version`]; [`crate::record`] describes all four.
 
@@ -218,11 +218,33 @@ pub struct Turn {
     pub created: u64,
 }
 
+/// When a process started, as the operating system reports it: clock ticks
+/// after boot on Linux, microseconds after the Unix epoch on macOS.
+///
+/// The operating system reuses pids, but not a pid and a start time together,
+/// so the two name one process. The value means nothing across platforms; it is
+/// only compared with another read for the same pid on the same machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StartTime(u64);
+
+impl StartTime {
+    /// The start time the operating system reported as `raw`.
+    #[must_use]
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
 /// Points a Claude process at the brief its next `/clear` loads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Waiting {
     /// The brief's id.
     pub id: BriefId,
+    /// When the Claude Code process the pointer is keyed by started: a later
+    /// process that gets the same pid has another start time, so its `/clear`
+    /// does not load this brief.
+    pub process_started: StartTime,
     /// When the pointer was set, in seconds since the Unix epoch.
     pub created: u64,
 }
@@ -321,8 +343,19 @@ mod tests {
 
     #[test]
     fn a_stored_record_with_a_bad_id_does_not_parse() {
-        let waiting = r#"{"id":"../etc","created":1}"#;
+        let waiting = r#"{"id":"../etc","process_started":1,"created":1}"#;
         assert!(serde_json::from_str::<Waiting>(waiting).is_err());
+    }
+
+    /// A pointer written before pointers held a start time cannot be proven
+    /// to belong to the process with its pid now, so it does not parse: the
+    /// plans read it as absent and a prune removes it.
+    #[test]
+    fn a_pointer_without_a_start_time_does_not_parse() {
+        let before_start_times = r#"{"id":"abc123","created":1}"#;
+        assert!(serde_json::from_str::<Waiting>(before_start_times).is_err());
+        let with_start_time = r#"{"id":"abc123","process_started":1,"created":1}"#;
+        assert!(serde_json::from_str::<Waiting>(with_start_time).is_ok());
     }
 
     #[test]
