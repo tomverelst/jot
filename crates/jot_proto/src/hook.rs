@@ -223,12 +223,22 @@ impl Intent {
                 }
             }
             Self::Drop { .. } => match records.live_waiting(pid, now) {
-                Some(waiting) => Plan {
+                Some(waiting) if records.live_brief(&waiting.id, now).is_some() => Plan {
                     output: Some(Output::block(format!(
                         "jot: dropped brief {}; the next /clear is a normal clear.",
                         waiting.id
                     ))),
                     effects: records.drop_brief(&waiting.id, now),
+                },
+                // The brief expired or was dropped with `jot drop <id>`: only
+                // the pointer is left, and a prune has removed any brief record.
+                Some(waiting) => Plan {
+                    output: Some(Output::block(format!(
+                        "jot: brief {} is already gone, expired or dropped; the next /clear is \
+                         a normal clear.",
+                        waiting.id
+                    ))),
+                    effects: vec![Effect::Remove(Key::Waiting(pid))],
                 },
                 None => blocked("jot: no brief is waiting; the next /clear is a normal clear."),
             },
@@ -941,6 +951,36 @@ mod tests {
             ],
             "the prune removes the expired pointer once, the drop the live ones"
         );
+    }
+
+    #[test]
+    fn drop_of_a_brief_already_gone_says_so_and_removes_the_pointer() {
+        let expired_brief = brief(OLDER_BRIEF_ID, NOW - EXPIRY.as_secs());
+        let drop = Intent::from_event(Event::UserPromptExpansion(expansion("drop")));
+        let pointer_goes = Effect::Remove(Key::Waiting(PID));
+        let cases = [
+            (
+                vec![expired_brief],
+                vec![
+                    Effect::Remove(Key::Brief(id(OLDER_BRIEF_ID))),
+                    pointer_goes.clone(),
+                ],
+                "expired, so the prune removes it first",
+            ),
+            (Vec::new(), vec![pointer_goes], "dropped with jot drop <id>"),
+        ];
+        for (briefs, effects, why) in cases {
+            let plan = drop.plan(&waiting_on(waiting(OLDER_BRIEF_ID), briefs), inputs());
+            assert_eq!(plan.effects, effects, "{why}");
+            assert_eq!(
+                plan.output,
+                Some(Output::block(format!(
+                    "jot: brief {OLDER_BRIEF_ID} is already gone, expired or dropped; the next \
+                     /clear is a normal clear."
+                ))),
+                "{why}"
+            );
+        }
     }
 
     #[test]

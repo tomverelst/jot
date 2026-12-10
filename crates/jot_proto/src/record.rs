@@ -19,7 +19,7 @@
 //! ## `briefs/<id>`
 //!
 //! - Written by the `Stop` of the `/jot` turn, from its `last_assistant_message`, under the first free id of [`BriefId::candidates`].
-//! - Read by `/clear` (to load it), `/jot load <id>` (to check it exists and is unexpired), `jot ls`, `jot show <id>`, `jot drop <id>` (to check the store holds it), and the saving `Stop`, whose new id must differ from every stored brief's ([`Records::free_id`]).
+//! - Read by `/clear` (to load it), `/jot load <id>` (to check it exists and is unexpired), `/jot drop` (to check the brief it would drop is still there), `jot ls`, `jot show <id>`, `jot drop <id>` (to check the store holds it), and the saving `Stop`, whose new id must differ from every stored brief's ([`Records::free_id`]).
 //! - Deleted by `/jot drop` (the brief this process waits on), `jot drop <id>`, and a prune; both drops also remove every live `waiting/<pid>` that points at it.
 //!   `/clear` does not delete it, so `jot ls` still lists it and `/jot load <id>` can bring it back.
 //!
@@ -58,12 +58,14 @@
 //! 1. `/jot` expands: `pending/<pid>` is written.
 //! 2. That turn stops: its `Stop` carries the same `prompt_id`, so `pending/<pid>` goes, and its `last_assistant_message` is written to `briefs/<id>` with `waiting/<pid>` pointing at it.
 //!    The `Stop` of any other turn finds no pending turn, or one with another `prompt_id`; it removes `pending/<pid>` if there is one and saves nothing.
+//!    The `Stop` also removes `pending/<pid>` and saves nothing when the turn has expired, when the message is empty (and says so), or when no brief id is free (and says so).
+//!    A corrupt `pending/<pid>` is kept, with a message saying why, until a prune removes it.
 //! 3. `/clear` in the same process: the brief `waiting/<pid>` points at goes in as context, and `waiting/<pid>` goes; the brief stays.
 //!
 //! # Expiry and pruning
 //!
 //! Every record expires 48 hours after its `created` time ([`EXPIRY`](crate::brief::EXPIRY)).
-//! The plans read an expired record as absent, with two exceptions: `jot drop <id>` deletes a brief the store holds even when it is expired or corrupt, and a new brief's id skips the ids of every stored brief, expired or corrupt ones too.
+//! The plans read an expired record as absent, with three exceptions: `jot drop <id>` deletes a brief the store holds even when it is expired or corrupt, `Stop` removes an expired pending turn (without saving it) since no prune runs on `Stop`, and a new brief's id skips the ids of every stored brief, expired or corrupt ones too.
 //! A prune ([`Records::prune`]) removes every expired or corrupt record of all four kinds.
 //! Each record expires on its own clock: a brief a process waits on goes when the brief expires, whatever the pointer's age.
 //! A prune runs first on every `/jot` command, on every `/clear`, and on `jot ls`; in a hook its removals are the plan's first effects.

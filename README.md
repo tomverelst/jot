@@ -104,7 +104,7 @@ The warning is words rather than a sign such as `!`, because screen readers skip
 
 ## Where briefs live
 
-Briefs are kept in `jot` inside Claude Code's configuration folder (`~/.claude/jot`, or `$CLAUDE_CONFIG_DIR/jot` when you set `CLAUDE_CONFIG_DIR`) for 48 hours, then deleted.
+Briefs are kept in `jot` inside Claude Code's configuration folder (`~/.claude/jot`, or `$CLAUDE_CONFIG_DIR/jot` when you set `CLAUDE_CONFIG_DIR`) and removed by the first `/jot`, `/clear` or `jot ls` after they turn 48 hours old.
 A `/clear` only loads a brief written in the same running Claude Code.
 Each brief also records the folder it was written in, which `jot ls` lists by.
 Set `JOT_DIR` to keep them somewhere else; it wins over both.
