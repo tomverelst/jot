@@ -18,9 +18,6 @@ const STOP: &str = include_str!("../crates/jot_claude_hooks/tests/fixtures/stop.
 const SESSION_START_CLEAR: &str =
     include_str!("../crates/jot_claude_hooks/tests/fixtures/session_start_clear.json");
 
-/// The Claude Code process the hooks claim to run under.
-const CLAUDE_PID: &str = "4242";
-
 /// The binary's version, which the plugin's should equal.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -69,7 +66,8 @@ impl Sandbox {
             .current_dir(&self.project)
             .env("JOT_DIR", &self.store)
             .env("HOME", &self.home)
-            .env("CLAUDE_PID", CLAUDE_PID)
+            // A live process, so `jot` can read when it started: this test.
+            .env("CLAUDE_PID", std::process::id().to_string())
             .env("CLAUDE_PLUGIN_ROOT", &self.plugin)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

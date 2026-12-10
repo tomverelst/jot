@@ -9,11 +9,13 @@
 //! |------|------------|-------|-----|
 //! | [`Kind::Brief`] | `briefs/<id>.json` | a saved [`Brief`]: its text, level, worktree, session and pid | [`BriefId`] |
 //! | [`Kind::Pending`] | `pending/<pid>.json` | the `/jot` [`Turn`] in flight: its `prompt_id`, session, worktree and level | Claude Code pid |
-//! | [`Kind::Waiting`] | `waiting/<pid>.json` | a [`Waiting`] pointer: the id of the brief the next `/clear` loads | Claude Code pid |
+//! | [`Kind::Waiting`] | `waiting/<pid>.json` | a [`Waiting`] pointer: the id of the brief the next `/clear` loads, and when the process that set it started | Claude Code pid |
 //! | [`Kind::VersionWarning`] | `warned/<pid>.json` | the [`VersionWarning`] last shown: its session and the two versions | Claude Code pid |
 //!
 //! Only briefs are keyed by id.
 //! The other three are keyed by pid alone, so a process has at most one of each, and writing a new one replaces the old.
+//! The operating system reuses pids, so a record keyed by a pid may be one an earlier process with that pid left, within the 48 hours before it expires.
+//! Only the waiting pointer needs to tell the two apart, and it holds the start time of the process that set it ([`StartTime`]); see [Pid reuse](#pid-reuse).
 //! The worktree is a field on the brief and the turn, not part of any key; `jot ls` filters briefs by it.
 //!
 //! ## `briefs/<id>`
@@ -32,9 +34,10 @@
 //!
 //! ## `waiting/<pid>`
 //!
-//! - Written by the `Stop` that saves a brief, and by `/jot load <id>`.
+//! - Written by the `Stop` that saves a brief, and by `/jot load <id>`, with the start time of the process that writes it; when that cannot be read, neither writes one.
 //! - Read by `/clear`, `/jot drop`, `jot drop <id>`, and `jot ls`, which marks the briefs a process waits on.
-//! - Deleted by `/clear` (so a brief loads once), a prune, and the dropping of the brief it points at.
+//!   `/clear` and `/jot drop` act only on a pointer whose start time is this process's.
+//! - Deleted by `/clear` (so a brief loads once, and an earlier process's pointer is not seen again), a prune, and the dropping of the brief it points at.
 //!   When `/jot drop` or `jot drop <id>` deletes a brief, they remove every live pointer to it, so no `/clear` looks for a brief that is gone.
 //!   When `/jot drop` finds its brief already gone or unreadable, it removes only its own pointer; any other pointer to that brief loads nothing and goes at its `/clear` or a prune.
 //!   A drop removes another process's pointer only if, re-read just before removal, it still points at the dropped brief ([`Effect::RemoveWaitingIfPointsAt`]).
@@ -58,6 +61,20 @@
 //!   It is apart from the brief so that `/jot load <id>` can point a process at an older brief, and so that loading a brief once leaves the brief in place.
 //! - The version warning remembers only that a session was told, so the warning shows once per session and not on every hook run.
 //!
+//! # Pid reuse
+//!
+//! A pid names one live process, but once that process exits the operating system may give the pid to a new one, which may be another Claude Code session in another project.
+//! The pid and the start time of the process together name one process (on Linux, where the start time counts clock ticks from boot, the start time holds the boot's id too, so a reboot within the 48 hours does not repeat it), so a waiting pointer holds the start time of the process that set it ([`Waiting::process_started`]), and a hook gets the start time of the process it runs for ([`Inputs::process_started`](crate::Inputs::process_started)).
+//!
+//! - `/clear` loads the brief only when the two are equal; a pointer an earlier process left is removed unloaded, so the new session's `/clear` is a normal clear.
+//!   `/jot drop` finds no brief waiting and drops nothing.
+//! - When the hook cannot read the start time, no pointer can be proven to be this process's: the `Stop` saves the brief but points no `/clear` at it, `/jot load <id>` sets nothing, `/jot drop` drops nothing, and `/clear` removes the pointer without loading it; each tells the user why, and the brief stays for `jot show <id>`.
+//! - A pointer written before pointers held a start time does not parse: like any corrupt record it is read as absent and a prune removes it, and its brief stays for `/jot load <id>`.
+//!   It cannot be told from an earlier process's, so loading it would risk exactly the mistake the start time prevents.
+//!   So upgrading to a `jot` with start times drops any brief waiting at the time: the next `/clear` is a normal clear, and `/jot load <id>` makes the brief the waiting one again.
+//! - The pending turn needs no start time: the `Stop` saves it only when its `prompt_id`, unique to one prompt, is the one that stopped, so a later process's `Stop` only removes it.
+//! - The version warning needs none either: it covers only the session it names, and a later process runs other sessions, so it is warned as if no record were there.
+//!
 //! # Lifecycle
 //!
 //! 1. `/jot` expands: `pending/<pid>` is written.
@@ -66,6 +83,7 @@
 //!    The `Stop` also removes `pending/<pid>` and saves nothing when the turn has expired, when the message is empty (and says so), or when no brief id is free (and says so).
 //!    A corrupt `pending/<pid>` is kept, with a message saying why, until a prune removes it.
 //! 3. `/clear` in the same process: the brief `waiting/<pid>` points at goes in as context, and `waiting/<pid>` goes; the brief stays.
+//!    A `/clear` in a later process with the same pid finds another start time in `waiting/<pid>`: it loads nothing, and `waiting/<pid>` goes.
 //!
 //! # Expiry and pruning
 //!
@@ -82,7 +100,7 @@ use std::str::FromStr;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::brief::{Brief, BriefId, Turn, Waiting, is_expired};
+use crate::brief::{Brief, BriefId, StartTime, Turn, Waiting, is_expired};
 use crate::version::VersionWarning;
 
 /// The kinds of record a store keeps apart.
@@ -285,9 +303,23 @@ impl Records {
         live(find(&self.warned, &pid), now)
     }
 
-    /// The waiting pointer of `pid` when it is readable and unexpired.
+    /// The waiting pointer of `pid` when it is readable and unexpired,
+    /// whichever process with that pid set it.
     pub(crate) fn live_waiting(&self, pid: u32, now: u64) -> Option<&Waiting> {
         live(self.waiting(pid), now)
+    }
+
+    /// The live waiting pointer of `pid` when the process with that pid now,
+    /// which started at `process_started`, set it. One an earlier process
+    /// with the same pid set is not this process's.
+    pub(crate) fn own_waiting(
+        &self,
+        pid: u32,
+        process_started: StartTime,
+        now: u64,
+    ) -> Option<&Waiting> {
+        self.live_waiting(pid, now)
+            .filter(|waiting| waiting.process_started == process_started)
     }
 
     /// Deletes brief `id` and every live waiting pointer to it, so no
@@ -356,6 +388,7 @@ mod tests {
 
     const PID: u32 = 4242;
     const OTHER_PID: u32 = 4343;
+    const STARTED: StartTime = StartTime::new(1_700_000_000_000_000);
     const NOW: u64 = 1_800_000_000;
     const HOUR: u64 = 60 * 60;
     const OLD_ID: &str = "old123";
@@ -387,6 +420,7 @@ mod tests {
             id: pid,
             record: Ok(Waiting {
                 id: id(id_text),
+                process_started: STARTED,
                 created,
             }),
         }

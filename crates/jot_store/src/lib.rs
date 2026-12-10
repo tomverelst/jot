@@ -168,12 +168,13 @@ fn write_json<R: Record>(path: &Path, record: &R) -> Result<()> {
 mod tests {
     use std::path::PathBuf;
 
-    use jot_proto::{Brief, BriefId, Level, Turn, VersionWarning, Waiting};
+    use jot_proto::{Brief, BriefId, Level, StartTime, Turn, VersionWarning, Waiting};
 
     use super::*;
 
     const PID: u32 = 4242;
     const OTHER_PID: u32 = 4343;
+    const STARTED: StartTime = StartTime::new(1_700_000_000_000_000);
     const NOW: u64 = 1_800_000_000;
     const BRIEF_ID: &str = "abc123";
     const OTHER_BRIEF_ID: &str = "def456";
@@ -213,6 +214,7 @@ mod tests {
     fn waiting() -> Waiting {
         Waiting {
             id: id(BRIEF_ID),
+            process_started: STARTED,
             created: NOW,
         }
     }

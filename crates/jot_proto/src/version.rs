@@ -162,6 +162,7 @@ mod tests {
     fn inputs<'a>(binary: &'a str, plugin: Option<&'a str>) -> Inputs<'a> {
         Inputs {
             pid: PID,
+            process_started: None,
             now: NOW,
             nanos: 0,
             binary_version: binary,

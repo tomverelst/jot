@@ -13,6 +13,7 @@ use jot_proto::{Brief, Effect, Inputs, Intent, Key, Records, Turn, VersionWarnin
 use jot_store::Store;
 
 use crate::clock::Clock;
+use crate::process::ClaudeProcess;
 
 /// This binary's version, which the plugin's should equal.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -46,21 +47,22 @@ impl Jot {
         }
     }
 
-    /// Act on one hook event in Claude Code process `pid` and return the
-    /// output to print, if any.
+    /// Act on one hook event in the `claude` process and return the output
+    /// to print, if any.
     ///
     /// # Errors
     ///
     /// When the store cannot be read or written, except for `/jot drop` and
     /// `/jot load`, which answer that with a reason in the output.
-    pub fn hook(&self, pid: u32, mut event: Event) -> Result<Option<Output>> {
+    pub fn hook(&self, claude: ClaudeProcess, mut event: Event) -> Result<Option<Output>> {
         if let Event::UserPromptExpansion(expansion) = &mut event {
             expansion.cwd = worktree_key(&expansion.cwd);
         }
         let intent = Intent::from_event(event);
         let now = self.clock.now();
         let inputs = Inputs {
-            pid,
+            pid: claude.pid,
+            process_started: claude.started,
             now: now.as_secs(),
             nanos: now.subsec_nanos(),
             binary_version: VERSION,
@@ -146,7 +148,7 @@ impl Jot {
     }
 }
 
-/// Run one hook for Claude Code process `pid`: read the payload from
+/// Run one hook for the `claude` process: read the payload from
 /// `input`, act on it with the `Jot` that `jot` builds, and return the output
 /// to print, if any. `jot` is only called for an event `jot` handles.
 ///
@@ -155,7 +157,7 @@ impl Jot {
 /// would block the prompt and any other code is only visible in debug output.
 pub fn run_hook(
     mut input: impl Read,
-    pid: u32,
+    claude: ClaudeProcess,
     jot: impl FnOnce() -> Result<Jot>,
 ) -> Option<Output> {
     let mut payload = String::new();
@@ -165,7 +167,7 @@ pub fn run_hook(
         .and_then(|_| Event::parse(&payload).context("parsing the hook payload"))
         .and_then(|event| match event {
             Event::Other => Ok(None),
-            event => jot()?.hook(pid, event),
+            event => jot()?.hook(claude, event),
         });
     outcome.unwrap_or_else(|err| Some(Output::message(format!("jot: {err:#}"))))
 }
@@ -179,12 +181,13 @@ fn worktree_key(cwd: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use jot_proto::{BriefId, Level};
+    use jot_proto::{BriefId, Level, StartTime};
 
     use super::*;
 
     const NOW: u64 = 1_800_000_000;
     const OTHER_PID: u32 = 4343;
+    const OTHER_STARTED: StartTime = StartTime::new(1_700_000_000_000_000);
     const DROPPED_ID: &str = "old123";
     const NEW_ID: &str = "new123";
 
@@ -207,6 +210,7 @@ mod tests {
     fn pointer_to(id_text: &str) -> Waiting {
         Waiting {
             id: id(id_text),
+            process_started: OTHER_STARTED,
             created: NOW,
         }
     }

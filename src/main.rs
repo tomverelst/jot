@@ -1,5 +1,5 @@
 //! The `jot` binary, and the composition root: it builds the store, the clock,
-//! the Claude Code pid and the plugin's version from the process environment,
+//! the Claude Code pid and start time and the plugin's version from the process environment,
 //! wires them into a [`Jot`], runs the operation the command line names, and
 //! prints the result. Which environment variables name which folders, in
 //! which order, is wired here as [`jot_proto::dirs`] candidates.
@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use jot::{Clock, Jot};
+use jot::{ClaudeProcess, Clock, Jot};
 use jot_claude_hooks::{PLUGIN_MANIFEST, PluginManifest};
 use jot_proto::dirs::{self, Candidate, Env};
 use jot_store::Store;
@@ -120,7 +120,8 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Hook => {
             let jot = || Ok(build()?.with_plugin_version(plugin_version()));
-            if let Some(output) = jot::run_hook(io::stdin().lock(), claude_pid(), jot) {
+            let claude = ClaudeProcess::of(claude_pid());
+            if let Some(output) = jot::run_hook(io::stdin().lock(), claude, jot) {
                 writeln!(out, "{output}")?;
             }
         }

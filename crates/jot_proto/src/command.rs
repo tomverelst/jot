@@ -25,7 +25,9 @@ pub struct Listing {
 pub struct ListedBrief {
     /// The brief.
     pub brief: Brief,
-    /// Whether some Claude process loads it on its next `/clear`.
+    /// Whether an unexpired waiting pointer points at it. The process that
+    /// set the pointer may have exited, and a `/clear` loads it only in that
+    /// process, so this does not promise that any `/clear` will.
     pub waiting: bool,
 }
 
@@ -102,7 +104,7 @@ fn no_brief(id: &BriefId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::brief::{EXPIRY, Waiting};
+    use crate::brief::{EXPIRY, StartTime, Waiting};
     use crate::level::Level;
     use crate::record::{Key, Stored};
 
@@ -111,6 +113,7 @@ mod tests {
     const OTHER_PID: u32 = 4343;
     const THIRD_PID: u32 = 4444;
     const EXPIRED_PID: u32 = 4545;
+    const STARTED: StartTime = StartTime::new(1_700_000_000_000_000);
     const WORKTREE: &str = "/work/a";
     const OTHER_WORKTREE: &str = "/work/b";
     const OLDER_ID: &str = "old123";
@@ -156,6 +159,7 @@ mod tests {
             id: PID,
             record: Ok(Waiting {
                 id: id(id_text),
+                process_started: STARTED,
                 created,
             }),
         }

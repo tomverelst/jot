@@ -3,9 +3,9 @@
 
 use std::path::Path;
 
-use jot::{Clock, Jot, run_hook};
+use jot::{ClaudeProcess, Clock, Jot, run_hook};
 use jot_claude_hooks::{Decision, Event, Output};
-use jot_proto::{Level, Waiting};
+use jot_proto::{Level, StartTime, Waiting};
 use jot_store::Store;
 use serde_json::{Value, json};
 
@@ -24,6 +24,26 @@ const FIXTURE_CWD: &str = "/home/user/project";
 const FIXTURE_BRIEF_TEXT: &str = "BRIEF mid keep the exact error";
 const PID: u32 = 4242;
 const OTHER_PID: u32 = 4343;
+/// The Claude Code process the hooks run for.
+const CLAUDE: ClaudeProcess = ClaudeProcess {
+    pid: PID,
+    started: Some(StartTime::new(1_700_000_000_000_000)),
+};
+/// Another Claude Code process, running alongside `CLAUDE`.
+const OTHER_CLAUDE: ClaudeProcess = ClaudeProcess {
+    pid: OTHER_PID,
+    started: Some(StartTime::new(1_700_000_100_000_000)),
+};
+/// A Claude Code process that got `CLAUDE`'s pid after `CLAUDE` exited.
+const LATER_CLAUDE: ClaudeProcess = ClaudeProcess {
+    pid: PID,
+    started: Some(StartTime::new(1_700_000_200_000_000)),
+};
+/// `CLAUDE`, when its start time could not be read.
+const CLAUDE_START_UNKNOWN: ClaudeProcess = ClaudeProcess {
+    pid: PID,
+    started: None,
+};
 const NOW: u64 = 1_800_000_000;
 const MINUTE: u64 = 60;
 
@@ -50,11 +70,11 @@ fn context(output: &Output) -> &str {
         .additional_context
 }
 
-/// Run `/jot` and its `Stop` in Claude process `pid`; returns the saved
+/// Run `/jot` and its `Stop` in the `claude` process; returns the saved
 /// brief's id.
-fn jot_and_stop(jot: &Jot, pid: u32) -> String {
-    jot.hook(pid, event(EXPANSION_MID_WITH_NOTE)).unwrap();
-    jot.hook(pid, event(STOP)).unwrap();
+fn jot_and_stop(jot: &Jot, claude: ClaudeProcess) -> String {
+    jot.hook(claude, event(EXPANSION_MID_WITH_NOTE)).unwrap();
+    jot.hook(claude, event(STOP)).unwrap();
     let listing = jot.list(Path::new(FIXTURE_CWD)).unwrap();
     listing.briefs.first().unwrap().brief.id.to_string()
 }
@@ -64,10 +84,10 @@ fn full_loop_saves_the_jot_turn_and_loads_it_after_clear() {
     let dir = tempfile::tempdir().unwrap();
     let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
 
-    let expansion = jot.hook(PID, event(EXPANSION_MID_WITH_NOTE)).unwrap();
+    let expansion = jot.hook(CLAUDE, event(EXPANSION_MID_WITH_NOTE)).unwrap();
     assert!(context(expansion.as_ref().unwrap()).contains("keep the exact error"));
 
-    let saved = jot.hook(PID, event(STOP)).unwrap().unwrap();
+    let saved = jot.hook(CLAUDE, event(STOP)).unwrap().unwrap();
     assert!(saved.system_message.unwrap().contains("saved brief"));
     let listing = jot.list(Path::new(FIXTURE_CWD)).unwrap();
     let [listed] = listing.briefs.as_slice() else {
@@ -79,13 +99,16 @@ fn full_loop_saves_the_jot_turn_and_loads_it_after_clear() {
     assert_eq!(listed.brief.pid, PID);
     assert_eq!(jot.show(listed.brief.id.as_str()).unwrap(), listed.brief);
 
-    let loaded = jot.hook(PID, event(SESSION_START_CLEAR)).unwrap().unwrap();
+    let loaded = jot
+        .hook(CLAUDE, event(SESSION_START_CLEAR))
+        .unwrap()
+        .unwrap();
     let context = context(&loaded);
     assert!(context.contains(listed.brief.id.as_str()), "{context}");
     assert!(context.ends_with(FIXTURE_BRIEF_TEXT), "{context}");
 
     assert_eq!(
-        jot.hook(PID, event(SESSION_START_CLEAR)).unwrap(),
+        jot.hook(CLAUDE, event(SESSION_START_CLEAR)).unwrap(),
         None,
         "a second /clear is a normal clear"
     );
@@ -100,19 +123,77 @@ fn full_loop_saves_the_jot_turn_and_loads_it_after_clear() {
 fn clear_in_another_claude_process_loads_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
-    jot_and_stop(&jot, PID);
+    jot_and_stop(&jot, CLAUDE);
     assert_eq!(
-        jot.hook(OTHER_PID, event(SESSION_START_CLEAR)).unwrap(),
+        jot.hook(OTHER_CLAUDE, event(SESSION_START_CLEAR)).unwrap(),
         None
     );
-    assert!(jot.hook(PID, event(SESSION_START_CLEAR)).unwrap().is_some());
+    assert!(
+        jot.hook(CLAUDE, event(SESSION_START_CLEAR))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn clear_in_a_later_process_with_the_same_pid_loads_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    jot_and_stop(&jot, CLAUDE);
+    assert_eq!(
+        jot.hook(LATER_CLAUDE, event(SESSION_START_CLEAR)).unwrap(),
+        None
+    );
+    assert_eq!(
+        Store::new(dir.path()).list::<Waiting>().unwrap(),
+        [],
+        "the earlier process's pointer is gone"
+    );
+}
+
+#[test]
+fn without_a_start_time_the_brief_is_saved_but_never_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    jot.hook(CLAUDE_START_UNKNOWN, event(EXPANSION_MID_WITH_NOTE))
+        .unwrap();
+    let saved = jot
+        .hook(CLAUDE_START_UNKNOWN, event(STOP))
+        .unwrap()
+        .unwrap();
+    let message = saved.system_message.unwrap();
+    assert!(message.contains("but /clear will not load it"), "{message}");
+    assert_eq!(Store::new(dir.path()).list::<Waiting>().unwrap(), []);
+    let listing = jot.list(Path::new(FIXTURE_CWD)).unwrap();
+    assert_eq!(listing.briefs.len(), 1, "the brief is kept");
+    assert_eq!(
+        jot.hook(CLAUDE_START_UNKNOWN, event(SESSION_START_CLEAR))
+            .unwrap(),
+        None
+    );
+}
+
+/// A pointer written before pointers held a start time reads as absent, and
+/// the `/clear` prunes it; the brief stays for `/jot load <id>`.
+#[test]
+fn a_pointer_from_before_start_times_is_pruned_unloaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    let id = jot_and_stop(&jot, CLAUDE);
+    let pointer = dir.path().join("waiting").join(format!("{PID}.json"));
+    let before_start_times = json!({ "id": id, "created": NOW });
+    std::fs::write(&pointer, before_start_times.to_string()).unwrap();
+
+    assert_eq!(jot.hook(CLAUDE, event(SESSION_START_CLEAR)).unwrap(), None);
+    assert!(!pointer.exists(), "the /clear prunes it");
+    assert_eq!(jot.show(&id).unwrap().id.as_str(), id);
 }
 
 #[test]
 fn stop_without_a_jot_turn_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
-    assert_eq!(jot.hook(PID, event(STOP)).unwrap(), None);
+    assert_eq!(jot.hook(CLAUDE, event(STOP)).unwrap(), None);
     assert!(!dir.path().join("briefs").exists());
 }
 
@@ -120,11 +201,11 @@ fn stop_without_a_jot_turn_writes_nothing() {
 fn an_interrupted_jot_turn_is_forgotten() {
     let dir = tempfile::tempdir().unwrap();
     let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
-    jot.hook(PID, event(EXPANSION_MID_WITH_NOTE)).unwrap();
+    jot.hook(CLAUDE, event(EXPANSION_MID_WITH_NOTE)).unwrap();
     let later = with(STOP, "prompt_id", json!("another-prompt"));
-    assert_eq!(jot.hook(PID, event(&later)).unwrap(), None);
+    assert_eq!(jot.hook(CLAUDE, event(&later)).unwrap(), None);
     assert_eq!(
-        jot.hook(PID, event(STOP)).unwrap(),
+        jot.hook(CLAUDE, event(STOP)).unwrap(),
         None,
         "the interrupted /jot turn is gone"
     );
@@ -136,9 +217,9 @@ fn jot_without_a_prompt_id_never_saves() {
     let dir = tempfile::tempdir().unwrap();
     let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
     let expansion = with(EXPANSION_MID_WITH_NOTE, "prompt_id", Value::Null);
-    let warned = jot.hook(PID, event(&expansion)).unwrap().unwrap();
+    let warned = jot.hook(CLAUDE, event(&expansion)).unwrap().unwrap();
     assert!(warned.system_message.is_some());
-    assert_eq!(jot.hook(PID, event(STOP)).unwrap(), None);
+    assert_eq!(jot.hook(CLAUDE, event(STOP)).unwrap(), None);
     assert_eq!(jot.list(Path::new(FIXTURE_CWD)).unwrap().briefs, []);
 }
 
@@ -146,9 +227,9 @@ fn jot_without_a_prompt_id_never_saves() {
 fn drop_blocks_and_discards_the_waiting_brief() {
     let dir = tempfile::tempdir().unwrap();
     let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
-    let id = jot_and_stop(&jot, PID);
+    let id = jot_and_stop(&jot, CLAUDE);
 
-    let dropped = jot.hook(PID, event(EXPANSION_DROP)).unwrap().unwrap();
+    let dropped = jot.hook(CLAUDE, event(EXPANSION_DROP)).unwrap().unwrap();
     assert_eq!(dropped.decision, Some(Decision::Block));
     assert_eq!(
         dropped.reason,
@@ -157,7 +238,7 @@ fn drop_blocks_and_discards_the_waiting_brief() {
         ))
     );
     assert!(jot.show(&id).is_err());
-    assert_eq!(jot.hook(PID, event(SESSION_START_CLEAR)).unwrap(), None);
+    assert_eq!(jot.hook(CLAUDE, event(SESSION_START_CLEAR)).unwrap(), None);
 }
 
 #[test]
@@ -165,7 +246,7 @@ fn cli_drop_removes_the_waiting_pointer_to_the_brief() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path());
     let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
-    let id = jot_and_stop(&jot, PID);
+    let id = jot_and_stop(&jot, CLAUDE);
     assert_eq!(
         store.list::<Waiting>().unwrap().len(),
         1,
@@ -180,7 +261,7 @@ fn cli_drop_removes_the_waiting_pointer_to_the_brief() {
 fn load_makes_an_older_brief_the_waiting_one() {
     let dir = tempfile::tempdir().unwrap();
     let earlier = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW - MINUTE));
-    let older = jot_and_stop(&earlier, OTHER_PID);
+    let older = jot_and_stop(&earlier, OTHER_CLAUDE);
     let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
     let load = with(
         EXPANSION_DROP,
@@ -188,11 +269,14 @@ fn load_makes_an_older_brief_the_waiting_one() {
         json!(format!("load {older}")),
     );
 
-    let output = jot.hook(PID, event(&load)).unwrap().unwrap();
+    let output = jot.hook(CLAUDE, event(&load)).unwrap().unwrap();
     assert_eq!(output.decision, Some(Decision::Block));
     assert!(output.reason.unwrap().contains(&older));
 
-    let loaded = jot.hook(PID, event(SESSION_START_CLEAR)).unwrap().unwrap();
+    let loaded = jot
+        .hook(CLAUDE, event(SESSION_START_CLEAR))
+        .unwrap()
+        .unwrap();
     let context = context(&loaded);
     assert!(context.contains(&older), "{context}");
 }
@@ -202,7 +286,7 @@ fn load_of_a_malformed_id_blocks_with_the_reason() {
     let dir = tempfile::tempdir().unwrap();
     let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
     let load = with(EXPANSION_DROP, "command_args", json!("load ../etc"));
-    let output = jot.hook(PID, event(&load)).unwrap().unwrap();
+    let output = jot.hook(CLAUDE, event(&load)).unwrap().unwrap();
     assert_eq!(output.decision, Some(Decision::Block));
     let reason = output.reason.unwrap();
     assert!(reason.contains("is not a brief id"), "{reason}");
@@ -213,19 +297,22 @@ fn other_commands_write_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
     let other = with(EXPANSION_MID_WITH_NOTE, "command_name", json!("review"));
-    assert_eq!(jot.hook(PID, event(&other)).unwrap(), None);
+    assert_eq!(jot.hook(CLAUDE, event(&other)).unwrap(), None);
     assert!(!dir.path().join("pending").exists());
 }
 
 #[test]
 fn unknown_events_never_build_a_jot() {
     let payload = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash"}"#;
-    assert_eq!(run_hook(payload.as_bytes(), PID, || unreachable!()), None);
+    assert_eq!(
+        run_hook(payload.as_bytes(), CLAUDE, || unreachable!()),
+        None
+    );
 }
 
 #[test]
 fn malformed_payload_becomes_a_system_message() {
-    let output = run_hook("not json".as_bytes(), PID, || unreachable!()).unwrap();
+    let output = run_hook("not json".as_bytes(), CLAUDE, || unreachable!()).unwrap();
     let message = output.system_message.unwrap();
     assert!(
         message.starts_with("jot: parsing the hook payload"),
@@ -235,7 +322,7 @@ fn malformed_payload_becomes_a_system_message() {
 
 #[test]
 fn a_jot_that_cannot_be_built_becomes_a_system_message() {
-    let output = run_hook(STOP.as_bytes(), PID, || anyhow::bail!("no store")).unwrap();
+    let output = run_hook(STOP.as_bytes(), CLAUDE, || anyhow::bail!("no store")).unwrap();
     assert_eq!(output.system_message.as_deref(), Some("jot: no store"));
 }
 
@@ -243,7 +330,7 @@ fn a_jot_that_cannot_be_built_becomes_a_system_message() {
 fn show_and_drop_of_an_unknown_brief_fail() {
     let dir = tempfile::tempdir().unwrap();
     let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
-    let id = jot_and_stop(&jot, PID);
+    let id = jot_and_stop(&jot, CLAUDE);
     jot.discard(&id).unwrap();
     for err in [jot.show(&id).unwrap_err(), jot.discard(&id).unwrap_err()] {
         assert!(err.to_string().starts_with("no brief"), "{err}");
@@ -254,11 +341,11 @@ fn show_and_drop_of_an_unknown_brief_fail() {
 fn clear_whose_brief_is_corrupt_prunes_it_and_is_a_normal_clear() {
     let dir = tempfile::tempdir().unwrap();
     let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
-    let id = jot_and_stop(&jot, PID);
+    let id = jot_and_stop(&jot, CLAUDE);
     let file = dir.path().join("briefs").join(format!("{id}.json"));
     std::fs::write(&file, "{not json").unwrap();
 
-    assert_eq!(jot.hook(PID, event(SESSION_START_CLEAR)).unwrap(), None);
+    assert_eq!(jot.hook(CLAUDE, event(SESSION_START_CLEAR)).unwrap(), None);
     assert!(!file.exists(), "the /clear prunes the corrupt brief first");
     assert!(
         !dir.path()
@@ -272,8 +359,8 @@ fn clear_whose_brief_is_corrupt_prunes_it_and_is_a_normal_clear() {
 fn briefs_saved_in_the_same_second_get_their_own_ids() {
     let dir = tempfile::tempdir().unwrap();
     let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
-    let first = jot_and_stop(&jot, PID);
-    jot_and_stop(&jot, PID);
+    let first = jot_and_stop(&jot, CLAUDE);
+    jot_and_stop(&jot, CLAUDE);
     let listing = jot.list(Path::new(FIXTURE_CWD)).unwrap();
     let ids: Vec<String> = listing
         .briefs
@@ -289,7 +376,7 @@ fn briefs_saved_in_the_same_second_get_their_own_ids() {
 fn listing_prunes_expired_and_corrupt_records() {
     let dir = tempfile::tempdir().unwrap();
     let earlier = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
-    let expired = jot_and_stop(&earlier, PID);
+    let expired = jot_and_stop(&earlier, CLAUDE);
     let corrupt = dir.path().join("briefs").join("garbage.json");
     std::fs::write(&corrupt, "{not json").unwrap();
 

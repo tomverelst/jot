@@ -40,6 +40,10 @@ jot_claude_hooks.workspace = true
 jot_proto.workspace = true
 jot_store.workspace = true
 
+# `proc_pidinfo`, for when the Claude Code process started.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.191"
+
 [lints]
 workspace = true
 
