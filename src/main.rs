@@ -25,13 +25,25 @@ const ROOT_ENV: &str = "JOT_DIR";
 /// `~/.claude`; the store lives inside it.
 const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 
-/// The brief store: `$JOT_DIR`, else `jot` in Claude Code's configuration
-/// folder.
-const STORE_ROOT: &[Candidate] = &[
-    Candidate::var(ROOT_ENV),
-    Candidate::joined(CLAUDE_CONFIG_DIR_ENV, "jot"),
-    Candidate::joined("HOME", ".claude/jot"),
-];
+/// Where the brief store may live, most specific first.
+struct StoreRootCandidates;
+
+impl StoreRootCandidates {
+    const CANDIDATES: &[Candidate] = &[
+        // An explicit override.
+        Candidate::var(ROOT_ENV),
+        // Claude Code's configuration folder, when moved.
+        Candidate::joined(CLAUDE_CONFIG_DIR_ENV, "jot"),
+        // Claude Code's default configuration folder.
+        Candidate::joined("HOME", ".claude/jot"),
+    ];
+
+    /// The first of [`Self::CANDIDATES`] `env` sets.
+    fn resolve(env: &impl Env) -> Result<PathBuf> {
+        let found = dirs::resolve(env, Self::CANDIDATES).context("the brief store has no place")?;
+        Ok(found.path)
+    }
+}
 
 /// Environment variable Claude Code sets for its hooks to the pid of the
 /// Claude Code process.
@@ -41,8 +53,8 @@ const CLAUDE_PID_ENV: &str = "CLAUDE_PID";
 /// plugin's folder.
 const PLUGIN_ROOT_ENV: &str = "CLAUDE_PLUGIN_ROOT";
 
-/// The manifest of the plugin running this hook.
-const PLUGIN_MANIFEST_PATH: &[Candidate] = &[Candidate::joined(PLUGIN_ROOT_ENV, PLUGIN_MANIFEST)];
+/// The manifest of the plugin running this hook: one place, so one candidate.
+const PLUGIN_MANIFEST_CANDIDATE: Candidate = Candidate::joined(PLUGIN_ROOT_ENV, PLUGIN_MANIFEST);
 
 /// The process environment.
 struct ProcessEnv;
@@ -126,23 +138,15 @@ fn main() -> Result<()> {
 
 /// `jot` over the store the environment names and the system clock.
 fn build() -> Result<Jot> {
-    Ok(Jot::new(
-        Store::new(store_root(&ProcessEnv)?),
-        Clock::System,
-    ))
-}
-
-/// The first of [`STORE_ROOT`] the environment sets.
-fn store_root(env: &impl Env) -> Result<PathBuf> {
-    let found = dirs::resolve(env, STORE_ROOT).context("the brief store has no place")?;
-    Ok(found.path)
+    let root = StoreRootCandidates::resolve(&ProcessEnv)?;
+    Ok(Jot::new(Store::new(root), Clock::System))
 }
 
 /// The version in the manifest of the plugin running this hook. `None` when
 /// the hook runs outside a plugin or the manifest cannot be read: the
 /// version check is a courtesy, never a reason for a hook to fail.
 fn plugin_version() -> Option<String> {
-    let manifest = dirs::resolve(&ProcessEnv, PLUGIN_MANIFEST_PATH).ok()?;
+    let manifest = dirs::resolve(&ProcessEnv, &[PLUGIN_MANIFEST_CANDIDATE]).ok()?;
     let text = fs::read_to_string(manifest.path).ok()?;
     PluginManifest::parse(&text).ok()?.version
 }
@@ -179,7 +183,7 @@ mod tests {
     }
 
     fn store_root_in(vars: &[(&'static str, &'static str)]) -> Result<PathBuf> {
-        store_root(&MapEnv(vars.iter().copied().collect()))
+        StoreRootCandidates::resolve(&MapEnv(vars.iter().copied().collect()))
     }
 
     #[test]
