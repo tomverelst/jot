@@ -116,6 +116,7 @@ Claude Code runs a `statusLine` command with JSON on stdin, after each assistant
 `jot meter` reads `context_window.current_usage` from it: the input tokens of the newest API response (`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`), against `context_window_size`.
 That usage is `null` before the first response and `null` or zeros right after `/compact`; only then does `jot meter` read the last 256 KiB of `transcript_path` and pass its whole lines to `jot_claude_transcript::latest_context_tokens`.
 That takes the newest main-conversation `assistant` line with input tokens, or a newer `compact_boundary`'s `postTokens`, and skips subagent lines, synthetic API errors and lines it cannot parse.
+A manual `/compact` boundary carries `postTokens`, but an automatic compaction's does not, so after an automatic compaction the meter shows `--` until the next response; that is intended, as the size is not known until then.
 The window is 200k when the input gives none, as in releases before `context_window`; a 1M-token session past 200k then shows a full red bar over 100%.
 One API response may span several `assistant` lines with the same `message.id`, each with the same `usage`, so usage is never summed across lines.
 

@@ -95,6 +95,7 @@ To show it, set it as the status line in `~/.claude/settings.json`:
 ```
 
 It reads the token counts Claude Code passes the status line, and the session's transcript when those are missing, as right after `/compact`.
+After an automatic compaction it shows `--` until the next response.
 
 ## Accessibility
 

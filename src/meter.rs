@@ -49,8 +49,10 @@ fn read_tail(path: &Path, limit: u64) -> Result<Option<String>> {
     // From the byte before `start`, so that a line starting at `start` is
     // kept: everything up to the first newline is a partial line.
     file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+    // At most the byte before `start` and `limit` more, even when Claude
+    // Code appends to the file meanwhile.
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
     let whole_lines = if start == 0 {
         bytes.as_slice()
     } else {
