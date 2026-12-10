@@ -1,6 +1,6 @@
-//! The records `jot` keeps (briefs, `/jot` turns in flight, waiting pointers),
-//! brief ids, the rule that expires all three records, and the summary and
-//! age a brief is shown with.
+//! Three of the records `jot` keeps (briefs, `/jot` turns in flight, waiting pointers), brief ids, the rule that expires all four kinds of record, and the summary and age a brief is shown with.
+//!
+//! The fourth record, the version warning, is in [`crate::version`]; [`crate::record`] describes all four.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use crate::level::Level;
 /// The longest [`Brief::summary`], in characters.
 pub(crate) const SUMMARY_CHARS: usize = 60;
 
-/// How long a brief, a waiting pointer or a pending turn lives.
+/// How long a brief, a pending turn, a waiting pointer or a version warning lives.
 pub(crate) const EXPIRY: Duration = Duration::from_secs(48 * 60 * 60);
 
 /// Length of a generated brief id, in base-36 digits.

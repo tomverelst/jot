@@ -1,11 +1,77 @@
-//! How the records sit in a store, and the changes a plan makes to them.
+//! The records `jot` keeps, how a store keys them, and the changes a plan makes to them.
 //!
-//! A store holds four kinds of [`Record`]: briefs by [`BriefId`], and the
-//! waiting pointer, pending turn and version warning of each Claude Code
-//! process by its pid (`/clear` keeps the process but starts a new session
-//! id). The store only
-//! reads, writes, lists and removes them; what has expired, what is corrupt
-//! and what goes is decided here.
+//! This is the one reference for the four kinds of [`Record`].
+//! The store (`jot_store`) only reads, writes, lists and removes them; what has expired, what is corrupt and what goes is decided here and in the plans of [`crate::hook`] and [`crate::command`].
+//!
+//! # The four kinds
+//!
+//! | Kind | Store path | Holds | Key |
+//! |------|------------|-------|-----|
+//! | [`Kind::Brief`] | `briefs/<id>.json` | a saved [`Brief`]: its text, level, worktree, session and pid | [`BriefId`] |
+//! | [`Kind::Pending`] | `pending/<pid>.json` | the `/jot` [`Turn`] in flight: its `prompt_id`, session, worktree and level | Claude Code pid |
+//! | [`Kind::Waiting`] | `waiting/<pid>.json` | a [`Waiting`] pointer: the id of the brief the next `/clear` loads | Claude Code pid |
+//! | [`Kind::VersionWarning`] | `warned/<pid>.json` | the [`VersionWarning`] last shown: its session and the two versions | Claude Code pid |
+//!
+//! Only briefs are keyed by id.
+//! The other three are keyed by pid alone, so a process has at most one of each, and writing a new one replaces the old.
+//! The worktree is a field on the brief and the turn, not part of any key; `jot ls` filters briefs by it.
+//!
+//! ## `briefs/<id>`
+//!
+//! - Written by the `Stop` of the `/jot` turn, from its `last_assistant_message`, under the first free id of [`BriefId::candidates`].
+//! - Read by `/clear` (to load it), `/jot load <id>` (to check it exists and is unexpired), `jot ls` and `jot show <id>`.
+//! - Deleted by `/jot drop` (the brief this process waits on), `jot drop <id>`, and a prune.
+//!   `/clear` does not delete it, so `jot ls` still lists it and `/jot load <id>` can bring it back.
+//!
+//! ## `pending/<pid>`
+//!
+//! - Written when `/jot [level] [note]` expands, and only if the expansion carries a `prompt_id`.
+//! - Read by the next `Stop` in the same process.
+//! - Deleted by that `Stop`, whichever turn it ends, and by a prune.
+//!   A corrupt one is kept at `Stop`, with a message saying why, until a prune removes it.
+//!
+//! ## `waiting/<pid>`
+//!
+//! - Written by the `Stop` that saves a brief, and by `/jot load <id>`.
+//! - Read by `/clear`, `/jot drop`, and `jot ls`, which marks the briefs a process waits on.
+//! - Deleted by `/clear` (so a brief loads once), `/jot drop`, and a prune.
+//!
+//! ## `warned/<pid>`
+//!
+//! - Written at the end of a hook run whose binary and plugin versions differ, unless this process holds a live warning for the same session and versions (see [`crate::version`]).
+//! - Read by that same check on later hook runs.
+//! - Deleted only by a prune.
+//!   `/clear` starts a new session id, so the new session is warned once too.
+//!
+//! # Why four records
+//!
+//! - A pending turn exists before any brief text does.
+//!   The expansion knows the level and the `prompt_id`; only the `Stop` with the same `prompt_id` has the final message.
+//!   Matching on `prompt_id` keeps any other turn's message from being saved as the brief.
+//! - The waiting pointer is keyed by pid because `/clear` keeps the Claude Code process but starts a new session id: the pid is what the `Stop` and the `SessionStart` after `/clear` share.
+//!   It is apart from the brief so that `/jot load <id>` can point a process at an older brief, and so that loading a brief once leaves the brief in place.
+//! - The version warning remembers only that a session was told, so the warning shows once per session and not on every hook run.
+//!
+//! # Lifecycle
+//!
+//! 1. `/jot` expands: `pending/<pid>` is written.
+//! 2. That turn stops: `pending/<pid>` goes, and `briefs/<id>` and `waiting/<pid>` are written.
+//!    The `Stop` of any other turn removes `pending/<pid>` and saves nothing.
+//! 3. `/clear` in the same process: the brief `waiting/<pid>` points at goes in as context, and `waiting/<pid>` goes; the brief stays.
+//!
+//! # Expiry and pruning
+//!
+//! Every record expires 48 hours after its `created` time ([`EXPIRY`](crate::brief::EXPIRY)), and an expired record is read as absent.
+//! A prune ([`Records::prune`]) removes every expired or corrupt record of all four kinds.
+//! Each record expires on its own clock: a brief a process waits on goes when the brief expires, whatever the pointer's age.
+//! A prune runs first on every `/jot` command, on every `/clear`, and on `jot ls`.
+//! It never runs on `Stop`, which fires after every turn, nor on `jot show` or `jot drop`.
+//!
+//! # Known quirk
+//!
+//! `jot drop <id>` deletes the brief but leaves any `waiting/<pid>` that points at it.
+//! The next `/clear` in that process finds no brief, removes the pointer and loads nothing, so it is a normal clear.
+//! `/jot drop` has no such gap: it removes the pointer and the brief together.
 
 use std::fmt;
 use std::str::FromStr;

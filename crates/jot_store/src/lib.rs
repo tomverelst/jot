@@ -1,11 +1,13 @@
 //! `jot`'s store: each record a JSON file under one root folder.
 //!
 //! ```text
-//! briefs/<id>.json    a brief
-//! waiting/<pid>.json  the brief the next `/clear` in Claude process <pid> loads
-//! pending/<pid>.json  a `/jot` turn in flight in Claude process <pid>
-//! warned/<pid>.json   the version warning last shown in Claude process <pid>
+//! briefs/<id>.json    Kind::Brief, by brief id
+//! pending/<pid>.json  Kind::Pending, by Claude Code pid
+//! waiting/<pid>.json  Kind::Waiting, by Claude Code pid
+//! warned/<pid>.json   Kind::VersionWarning, by Claude Code pid
 //! ```
+//!
+//! What each record holds, who writes, reads and deletes it, and when it expires are described once, in the module doc of `crates/jot_proto/src/record.rs`.
 //!
 //! This is the file adapter only. It lists, writes and removes the records
 //! `jot_proto` defines, by their kind and id; what has expired, what a

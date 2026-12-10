@@ -12,6 +12,8 @@
 //! 3. `/clear` fires `SessionStart` with `source: clear` in the same process:
 //!    the waiting brief goes in as `additionalContext`.
 //!
+//! The records each step writes, reads and deletes, why they are apart and when they expire are described once, in [`crate::record`].
+//!
 //! `/jot drop` and `/jot load <id>` are answered here: the expansion is
 //! blocked and `reason` tells the user the outcome, so no model turn runs.
 //!
