@@ -9,8 +9,9 @@ use std::path::Path;
 
 use jot_claude_hooks::StatusLineInput;
 
-/// The window assumed when the input does not give one: every current model
-/// has at least this many tokens.
+/// The window assumed when the input does not give one, as in Claude Code
+/// releases before `context_window`: every current model has at least this
+/// many tokens. A 1M-token session past it shows a full bar over 100%.
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
 
 /// How full the context window is.
@@ -54,19 +55,19 @@ pub fn transcript_to_read(input: &StatusLineInput) -> Option<&Path> {
 }
 
 /// How full the context window is: from `input`, else from `transcript` (the
-/// text of [`transcript_to_read`]), else empty. The window is the input's,
-/// else [`DEFAULT_CONTEXT_WINDOW`].
+/// text of [`transcript_to_read`], or its tail). `None` when neither says,
+/// as in a fresh session. The window is the input's, else
+/// [`DEFAULT_CONTEXT_WINDOW`].
 #[must_use]
-pub fn measure(input: &StatusLineInput, transcript: Option<&str>) -> ContextUse {
+pub fn measure(input: &StatusLineInput, transcript: Option<&str>) -> Option<ContextUse> {
     let tokens = input
         .context_tokens()
-        .or_else(|| transcript.and_then(jot_claude_transcript::context_tokens))
-        .unwrap_or(0);
+        .or_else(|| transcript.and_then(jot_claude_transcript::latest_context_tokens))?;
     let window = input
         .context_window_size()
         .filter(|&size| size > 0)
         .unwrap_or(DEFAULT_CONTEXT_WINDOW);
-    ContextUse { tokens, window }
+    Some(ContextUse { tokens, window })
 }
 
 #[cfg(test)]
@@ -105,10 +106,10 @@ mod tests {
         assert_eq!(transcript_to_read(&input), None);
         assert_eq!(
             measure(&input, Some(TRANSCRIPT)),
-            ContextUse {
+            Some(ContextUse {
                 tokens: INPUT_TOKENS,
                 window: ONE_MILLION
-            }
+            })
         );
     }
 
@@ -118,26 +119,33 @@ mod tests {
         assert_eq!(transcript_to_read(&input), Some(Path::new(TRANSCRIPT_PATH)));
         assert_eq!(
             measure(&input, Some(TRANSCRIPT)),
-            ContextUse {
+            Some(ContextUse {
                 tokens: TRANSCRIPT_TOKENS,
                 window: ONE_MILLION
-            }
+            })
         );
     }
 
     #[test]
-    fn without_either_the_context_is_empty_in_the_default_window() {
+    fn without_either_nothing_is_known() {
         let older = StatusLineInput::default();
         assert_eq!(transcript_to_read(&older), None);
-        assert_eq!(
-            measure(&older, None),
-            ContextUse {
-                tokens: 0,
-                window: DEFAULT_CONTEXT_WINDOW
-            }
-        );
-        let zero_window = input(Some(INPUT_TOKENS), Some(0));
-        assert_eq!(measure(&zero_window, None).window, DEFAULT_CONTEXT_WINDOW);
+        assert_eq!(measure(&older, None), None);
+        let fresh = input(None, Some(ONE_MILLION));
+        assert_eq!(measure(&fresh, Some("")), None);
+    }
+
+    #[test]
+    fn without_a_window_the_default_is_assumed() {
+        for window in [None, Some(0)] {
+            assert_eq!(
+                measure(&input(Some(INPUT_TOKENS), window), None),
+                Some(ContextUse {
+                    tokens: INPUT_TOKENS,
+                    window: DEFAULT_CONTEXT_WINDOW
+                })
+            );
+        }
     }
 
     #[test]

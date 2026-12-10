@@ -130,7 +130,7 @@ fn main() -> Result<()> {
             writeln!(out, "Dropped brief {id}.")?;
         }
         Command::Meter => match jot::read_context_use(io::stdin().lock()) {
-            Ok(context) => cli::write_meter(&mut out, &context)?,
+            Ok(context) => cli::write_meter(&mut out, context.as_ref())?,
             // An empty status line, with the reason in `claude --debug`: a
             // status line never shows an error.
             Err(err) => eprintln!("jot meter: {err:#}"),

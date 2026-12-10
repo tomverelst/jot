@@ -123,7 +123,7 @@ fn blocks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Block>, D::E
     })
 }
 
-/// The token counts of one API response.
+/// The token counts of one API response. A count the line lacks is 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Usage {
@@ -171,9 +171,9 @@ pub enum SystemSubtype {
     Other,
 }
 
-/// What a compaction did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// What a compaction did. A count the line lacks is `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct CompactMetadata {
     /// Tokens in the context before.
     pub pre_tokens: Option<u64>,
@@ -188,9 +188,10 @@ pub struct CompactMetadata {
 ///
 /// Reads from the end and stops at the first line that tells, skipping lines
 /// it cannot parse, subagents' lines and responses without input tokens
-/// (the ones Claude Code makes up itself).
+/// (the ones Claude Code makes up itself). `transcript` may be the file's
+/// tail only: the answer is near the end.
 #[must_use]
-pub fn context_tokens(transcript: &str) -> Option<u64> {
+pub fn latest_context_tokens(transcript: &str) -> Option<u64> {
     transcript
         .lines()
         .rev()
@@ -243,31 +244,37 @@ mod tests {
 
     #[test]
     fn context_is_the_newest_real_responses_input() {
-        assert_eq!(context_tokens(SESSION), Some(AFTER_COMPACTION));
+        assert_eq!(latest_context_tokens(SESSION), Some(AFTER_COMPACTION));
     }
 
     #[test]
     fn context_right_after_a_compaction_is_what_it_left() {
         let compacted = session_up_to("\"Now add a test\"");
-        assert_eq!(context_tokens(&compacted), Some(COMPACTED_TO));
+        assert_eq!(latest_context_tokens(&compacted), Some(COMPACTED_TO));
     }
 
     #[test]
     fn context_before_a_compaction_ignores_later_lines_of_other_types() {
         let before = session_up_to("\"permission-mode\"");
-        assert_eq!(context_tokens(&before), Some(BEFORE_COMPACTION));
+        assert_eq!(latest_context_tokens(&before), Some(BEFORE_COMPACTION));
     }
 
     #[test]
     fn context_is_unknown_before_the_first_response() {
-        assert_eq!(context_tokens(&session_up_to("\"Fix the parser\"}")), None);
-        assert_eq!(context_tokens(""), None);
+        assert_eq!(
+            latest_context_tokens(&session_up_to("\"Fix the parser\"}")),
+            None
+        );
+        assert_eq!(latest_context_tokens(""), None);
     }
 
     #[test]
     fn context_after_a_compaction_without_counts_is_unknown() {
         let boundary = r#"{"type":"system","subtype":"compact_boundary"}"#;
-        assert_eq!(context_tokens(&format!("{SESSION}\n{boundary}")), None);
+        assert_eq!(
+            latest_context_tokens(&format!("{SESSION}\n{boundary}")),
+            None
+        );
     }
 
     #[test]
@@ -276,7 +283,18 @@ mod tests {
             r#"{"type":"assistant","isSidechain":true,"message":{"usage":{"input_tokens":99}}}"#;
         let torn = r#"{"type":"assistant","message":{"usa"#;
         let transcript = format!("{SESSION}\n{subagent}\n{torn}");
-        assert_eq!(context_tokens(&transcript), Some(AFTER_COMPACTION));
+        assert_eq!(latest_context_tokens(&transcript), Some(AFTER_COMPACTION));
+    }
+
+    #[test]
+    fn usage_and_compaction_lacking_counts_still_parse() {
+        let usage_without_cache = r#"{"type":"assistant","message":{"usage":{"input_tokens":7}}}"#;
+        assert_eq!(latest_context_tokens(usage_without_cache), Some(7));
+        let metadata_without_counts = r#"{"type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"auto"}}"#;
+        let Entry::System(entry) = Entry::parse(metadata_without_counts).unwrap() else {
+            panic!("not a system entry");
+        };
+        assert_eq!(entry.compact_metadata, Some(CompactMetadata::default()));
     }
 
     #[test]

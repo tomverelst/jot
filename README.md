@@ -85,6 +85,7 @@ From a shell:
 ```
 
 The bar is green, yellow from 50% and red from 80%, where compaction is near.
+Before the first response it shows `░░░░░░░░░░ --`.
 To show it, set it as the status line in `~/.claude/settings.json`:
 
 ```json

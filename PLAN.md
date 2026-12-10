@@ -114,13 +114,14 @@ jot install   # optional, for the meter
 
 Claude Code runs a `statusLine` command with JSON on stdin, after each assistant message and after `/compact`.
 `jot meter` reads `context_window.current_usage` from it: the input tokens of the newest API response (`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`), against `context_window_size`.
-That usage is `null` before the first response and `null` or zeros right after `/compact`; only then does `jot meter` read `transcript_path`, through `jot_claude_transcript::context_tokens`.
+That usage is `null` before the first response and `null` or zeros right after `/compact`; only then does `jot meter` read the last 256 KiB of `transcript_path` and pass its whole lines to `jot_claude_transcript::latest_context_tokens`.
 That takes the newest main-conversation `assistant` line with input tokens, or a newer `compact_boundary`'s `postTokens`, and skips subagent lines, synthetic API errors and lines it cannot parse.
-The window is 200k when the input gives none, as in releases before `context_window`.
+The window is 200k when the input gives none, as in releases before `context_window`; a 1M-token session past 200k then shows a full red bar over 100%.
 One API response may span several `assistant` lines with the same `message.id`, each with the same `usage`, so usage is never summed across lines.
 
 The line is a 10-cell bar, the percentage of the window and the tokens, e.g. `██████░░░░ 62% 124k/200k`.
 The bar is green, yellow from 50% (time to `/jot`) and red from 80% (compaction is near).
+When neither the input nor the transcript's tail gives a number, as in a fresh session or when a tool result larger than the tail follows the newest response, it prints `░░░░░░░░░░ --`.
 On an error `jot meter` prints nothing to stdout, the reason to stderr (`claude --debug` shows it) and exits 0, so the status line goes blank instead of showing a backtrace.
 
 ## Backlog

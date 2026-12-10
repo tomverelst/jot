@@ -46,9 +46,17 @@ const YELLOW: &str = "\x1b[33m";
 const RED: &str = "\x1b[31m";
 const RESET: &str = "\x1b[0m";
 
+/// What `jot meter` shows before anything says how full the context is,
+/// as in a fresh session: an empty bar, uncoloured.
+const METER_PLACEHOLDER: &str = "░░░░░░░░░░ --";
+
 /// `jot meter`: a coloured bar, the percentage of the window in use, and
-/// the tokens in use out of the window, on one line.
-pub fn write_meter(out: &mut impl Write, context: &ContextUse) -> io::Result<()> {
+/// the tokens in use out of the window, on one line; or the placeholder
+/// when that is not known.
+pub fn write_meter(out: &mut impl Write, context: Option<&ContextUse>) -> io::Result<()> {
+    let Some(context) = context else {
+        return writeln!(out, "{METER_PLACEHOLDER}");
+    };
     let percent = context.percent();
     let colour = match percent {
         _ if percent >= METER_RED_FROM => RED,
@@ -150,7 +158,7 @@ mod tests {
 
     fn meter(tokens: u64, window: u64) -> String {
         let mut out = Vec::new();
-        write_meter(&mut out, &ContextUse { tokens, window }).unwrap();
+        write_meter(&mut out, Some(&ContextUse { tokens, window })).unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -188,6 +196,13 @@ mod tests {
             meter(0, 1_000_000),
             format!("{GREEN}░░░░░░░░░░{RESET} 0% 0/1M\n")
         );
+    }
+
+    #[test]
+    fn meter_without_a_reading_is_the_placeholder() {
+        let mut out = Vec::new();
+        write_meter(&mut out, None).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "░░░░░░░░░░ --\n");
     }
 
     #[test]

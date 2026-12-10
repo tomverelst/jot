@@ -22,6 +22,12 @@ const BEFORE_FIRST_RESPONSE: &str = include_str!(
 const TRANSCRIPT: &str =
     include_str!("../crates/jot_claude_transcript/tests/fixtures/session.jsonl");
 
+/// What `jot meter` prints when nothing says how full the context is.
+const PLACEHOLDER: &str = "░░░░░░░░░░ --\n";
+
+/// More than the meter reads of a transcript's end.
+const PAST_THE_TAIL: usize = 512 * 1024;
+
 const GREEN: &str = "\x1b[32m";
 const YELLOW: &str = "\x1b[33m";
 const RESET: &str = "\x1b[0m";
@@ -82,12 +88,36 @@ fn meter_without_usage_reads_the_transcript() {
 }
 
 #[test]
-fn meter_before_the_transcript_exists_is_empty() {
+fn meter_before_the_transcript_exists_is_the_placeholder() {
     let home = tempfile::tempdir().unwrap();
     let missing = home.path().join("not-yet.jsonl");
     assert_eq!(
         meter_line(home.path(), &without_usage(&missing)),
-        format!("{GREEN}░░░░░░░░░░{RESET} 0% 0/1M\n")
+        PLACEHOLDER
+    );
+}
+
+#[test]
+fn meter_reads_only_the_transcripts_tail() {
+    let home = tempfile::tempdir().unwrap();
+    let transcript = home.path().join("session.jsonl");
+    let filler = format!(
+        "{{\"type\":\"attachment\",\"padding\":\"{}\"}}\n",
+        "x".repeat(PAST_THE_TAIL)
+    );
+
+    std::fs::write(&transcript, format!("{filler}{TRANSCRIPT}")).unwrap();
+    assert_eq!(
+        meter_line(home.path(), &without_usage(&transcript)),
+        format!("{GREEN}░░░░░░░░░░{RESET} 1% 5k/1M\n"),
+        "a long history before the newest response is skipped"
+    );
+
+    std::fs::write(&transcript, format!("{TRANSCRIPT}\n{filler}")).unwrap();
+    assert_eq!(
+        meter_line(home.path(), &without_usage(&transcript)),
+        PLACEHOLDER,
+        "a response further back than the tail is not looked for"
     );
 }
 
