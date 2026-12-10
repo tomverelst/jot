@@ -33,7 +33,7 @@ const MID_SESSION_PLAIN: &str = "██████░░░░ 62% 124k/200k\n"
 
 /// What `jot meter` prints for [`TRANSCRIPT`] in the 1M window of
 /// [`BEFORE_FIRST_RESPONSE`].
-const TRANSCRIPT_LINE: &str = "\x1b[32m░░░░░░░░░░\x1b[0m 1% 5k/1M\n";
+const TRANSCRIPT_LINE: &str = "\x1b[32m░░░░░░░░░░\x1b[0m 0% 5k/1M\n";
 
 /// More than the meter reads of a transcript's end.
 const PAST_THE_TAIL: usize = 512 * 1024;

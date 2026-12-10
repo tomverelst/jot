@@ -120,7 +120,7 @@ A manual `/compact` boundary carries `postTokens`, but an automatic compaction's
 The window is 200k when the input gives none, as in releases before `context_window`; a 1M-token session past 200k then shows a full red bar over 100%.
 One API response may span several `assistant` lines with the same `message.id`, each with the same `usage`, so usage is never summed across lines.
 
-The line is a 10-cell bar, the percentage of the window and the tokens, e.g. `██████░░░░ 62% 124k/200k`.
+The line is a 10-cell bar, the percentage of the window and the tokens, e.g. `██████░░░░ 62% 124k/200k`; the bar and the percentage both round down, so they read full only at 100%.
 The bar is green, yellow from 50% (time to `/jot`) and red from 80% (compaction is near).
 With `NO_COLOR` set and not empty, the bar has no colour codes.
 From 80% the line also ends in ` nearly full`, so the warning does not rest on colour alone; words rather than `!`, which screen readers skip by default.

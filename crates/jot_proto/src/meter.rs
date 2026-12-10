@@ -24,39 +24,27 @@ pub struct ContextUse {
 }
 
 impl ContextUse {
-    /// [`Self::tokens`] as a whole percentage of [`Self::window`], rounded;
-    /// over 100 when the context overflows the window assumed.
+    /// [`Self::tokens`] as a whole percentage of [`Self::window`], rounded
+    /// down like [`Self::filled`], so both read full only at 100%; over 100
+    /// when the context overflows the window assumed.
     #[must_use]
     pub fn percent(&self) -> u64 {
-        self.share_of(100, Rounding::Nearest)
+        self.share_of(100)
     }
 
     /// How many of `cells` a bar fills, rounded down so that the bar is full
     /// only at 100%, and at most `cells`.
     #[must_use]
     pub fn filled(&self, cells: u64) -> u64 {
-        self.share_of(cells, Rounding::Down).min(cells)
+        self.share_of(cells).min(cells)
     }
 
-    /// `whole * tokens / window`, rounded as `rounding` says.
-    fn share_of(&self, whole: u64, rounding: Rounding) -> u64 {
+    /// `whole * tokens / window`, rounded down.
+    fn share_of(&self, whole: u64) -> u64 {
         let window = u128::from(self.window.max(1));
-        let half = match rounding {
-            Rounding::Nearest => window / 2,
-            Rounding::Down => 0,
-        };
-        let share = (u128::from(self.tokens) * u128::from(whole) + half) / window;
+        let share = u128::from(self.tokens) * u128::from(whole) / window;
         u64::try_from(share).unwrap_or(u64::MAX)
     }
-}
-
-/// How [`ContextUse::share_of`] rounds.
-#[derive(Debug, Clone, Copy)]
-enum Rounding {
-    /// To the nearest integer, halves up.
-    Nearest,
-    /// Down.
-    Down,
 }
 
 /// The transcript to read, when `input` does not say how full the context is.
@@ -171,14 +159,14 @@ mod tests {
     /// 69.9% of the default window: 6.99 cells, which round down.
     const NEARLY_SEVEN_CELLS: u64 = DEFAULT_CONTEXT_WINDOW * 699 / 1000;
 
-    /// 99% of the default window: a bar one cell short of full.
-    const NINETY_NINE_PERCENT: u64 = DEFAULT_CONTEXT_WINDOW * 99 / 100;
+    /// 99.5% of the default window: 99% and a bar one cell short of full.
+    const NINETY_NINE_AND_A_HALF_PERCENT: u64 = DEFAULT_CONTEXT_WINDOW * 995 / 1000;
 
     /// Half again as large as the default window.
     const ONE_AND_A_HALF_WINDOWS: u64 = DEFAULT_CONTEXT_WINDOW * 3 / 2;
 
     #[test]
-    fn percent_rounds_to_the_nearest_and_the_bar_down() {
+    fn percent_and_bar_round_down() {
         let at = |tokens| ContextUse {
             tokens,
             window: DEFAULT_CONTEXT_WINDOW,
@@ -186,9 +174,11 @@ mod tests {
         assert_eq!(at(0).percent(), 0);
         assert_eq!(at(SIXTY_TWO_PERCENT).percent(), 62);
         assert_eq!(at(SIXTY_TWO_PERCENT).filled(CELLS), 6);
-        assert_eq!(at(NEARLY_SEVEN_CELLS).percent(), 70);
+        assert_eq!(at(NEARLY_SEVEN_CELLS).percent(), 69);
         assert_eq!(at(NEARLY_SEVEN_CELLS).filled(CELLS), 6);
-        assert_eq!(at(NINETY_NINE_PERCENT).filled(CELLS), CELLS - 1);
+        let nearly_full = at(NINETY_NINE_AND_A_HALF_PERCENT);
+        assert_eq!(nearly_full.percent(), 99);
+        assert_eq!(nearly_full.filled(CELLS), CELLS - 1);
         assert_eq!(at(DEFAULT_CONTEXT_WINDOW).percent(), 100);
         assert_eq!(at(DEFAULT_CONTEXT_WINDOW).filled(CELLS), CELLS);
     }
