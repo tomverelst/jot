@@ -19,7 +19,7 @@
 //! ## `briefs/<id>`
 //!
 //! - Written by the `Stop` of the `/jot` turn, from its `last_assistant_message`, under the first free id of [`BriefId::candidates`].
-//! - Read by `/clear` (to load it), `/jot load <id>` (to check it exists and is unexpired), `jot ls` and `jot show <id>`.
+//! - Read by `/clear` (to load it), `/jot load <id>` (to check it exists and is unexpired), `jot ls`, `jot show <id>`, `jot drop <id>` (to check the store holds it), and the saving `Stop`, whose new id must differ from every stored brief's ([`Records::free_id`]).
 //! - Deleted by `/jot drop` (the brief this process waits on), `jot drop <id>`, and a prune.
 //!   `/clear` does not delete it, so `jot ls` still lists it and `/jot load <id>` can bring it back.
 //!
@@ -39,6 +39,7 @@
 //! ## `warned/<pid>`
 //!
 //! - Written at the end of a hook run whose binary and plugin versions differ, unless this process holds a live warning for the same session and versions (see [`crate::version`]).
+//!   Only a run with a session id and a plugin version writes one, so an ignored event never does.
 //! - Read by that same check on later hook runs.
 //! - Deleted only by a prune.
 //!   `/clear` starts a new session id, so the new session is warned once too.
@@ -55,16 +56,17 @@
 //! # Lifecycle
 //!
 //! 1. `/jot` expands: `pending/<pid>` is written.
-//! 2. That turn stops: `pending/<pid>` goes, and `briefs/<id>` and `waiting/<pid>` are written.
-//!    The `Stop` of any other turn removes `pending/<pid>` and saves nothing.
+//! 2. That turn stops: its `Stop` carries the same `prompt_id`, so `pending/<pid>` goes, and its `last_assistant_message` is written to `briefs/<id>` with `waiting/<pid>` pointing at it.
+//!    The `Stop` of any other turn finds no pending turn, or one with another `prompt_id`; it removes `pending/<pid>` if there is one and saves nothing.
 //! 3. `/clear` in the same process: the brief `waiting/<pid>` points at goes in as context, and `waiting/<pid>` goes; the brief stays.
 //!
 //! # Expiry and pruning
 //!
-//! Every record expires 48 hours after its `created` time ([`EXPIRY`](crate::brief::EXPIRY)), and an expired record is read as absent.
+//! Every record expires 48 hours after its `created` time ([`EXPIRY`](crate::brief::EXPIRY)).
+//! The plans read an expired record as absent, with two exceptions: `jot drop <id>` deletes a brief the store holds even when it is expired or corrupt, and a new brief's id skips the ids of every stored brief, expired or corrupt ones too.
 //! A prune ([`Records::prune`]) removes every expired or corrupt record of all four kinds.
 //! Each record expires on its own clock: a brief a process waits on goes when the brief expires, whatever the pointer's age.
-//! A prune runs first on every `/jot` command, on every `/clear`, and on `jot ls`.
+//! A prune runs first on every `/jot` command, on every `/clear`, and on `jot ls`; in a hook its removals are the plan's first effects.
 //! It never runs on `Stop`, which fires after every turn, nor on `jot show` or `jot drop`.
 //!
 //! # Known quirk
