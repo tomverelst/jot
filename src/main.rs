@@ -140,9 +140,10 @@ fn main() -> Result<()> {
                     .context("writing the status line")
             });
             // An empty status line, with the reason in `claude --debug`: a
-            // status line never shows an error, and exits 0.
+            // status line never shows an error, and exits 0, even when
+            // stderr is closed too.
             if let Err(err) = shown {
-                eprintln!("jot meter: {err:#}");
+                writeln!(io::stderr(), "jot meter: {err:#}").ok();
             }
         }
         stub @ (Command::Install | Command::Uninstall) => {

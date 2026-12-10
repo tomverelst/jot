@@ -165,6 +165,31 @@ fn meter_reads_only_the_transcripts_tail() {
 }
 
 #[test]
+fn meter_with_stdout_and_stderr_closed_still_exits_0() {
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jot"))
+        .arg("meter")
+        .env("HOME", home.path())
+        .env("JOT_DIR", home.path().join("jot"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Close both read ends before the meter, still waiting on stdin, writes.
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(MID_SESSION.as_bytes())
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+}
+
+#[test]
 fn meter_on_bad_input_prints_nothing_and_exits_0() {
     let home = tempfile::tempdir().unwrap();
     let unreadable = home.path().to_owned();

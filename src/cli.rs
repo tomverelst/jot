@@ -101,17 +101,18 @@ pub fn write_meter(
     )
 }
 
-/// A token count, short: `850`, `124k`, `1M`, `1.2M`.
+/// A token count, short and rounded down like the percentage, so a context
+/// short of the window never reads as the window: `850`, `124k`, `1M`,
+/// `1.2M`.
 fn tokens(count: u64) -> String {
     const THOUSAND: u64 = 1_000;
     const MILLION: u64 = 1_000_000;
-    let rounded = |unit: u64| count.saturating_add(unit / 2) / unit;
     if count < THOUSAND {
         count.to_string()
-    } else if rounded(THOUSAND) < THOUSAND {
-        format!("{}k", rounded(THOUSAND))
+    } else if count < MILLION {
+        format!("{}k", count / THOUSAND)
     } else {
-        let tenths = rounded(MILLION / 10);
+        let tenths = count / (MILLION / 10);
         match tenths % 10 {
             0 => format!("{}M", tenths / 10),
             tenth => format!("{}.{tenth}M", tenths / 10),
@@ -292,17 +293,30 @@ mod tests {
     }
 
     #[test]
+    fn meter_short_of_the_window_never_reads_as_the_window() {
+        let nearly_full = ContextUse {
+            tokens: DEFAULT_CONTEXT_WINDOW - 1,
+            window: DEFAULT_CONTEXT_WINDOW,
+        };
+        let mut out = Vec::new();
+        write_meter(&mut out, Some(&nearly_full), Colours::Plain).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("█████████░ 99% 199k/200k{METER_NEARLY_FULL}\n")
+        );
+    }
+
+    #[test]
     fn token_counts_are_short() {
         for (count, short) in [
             (0, "0"),
             (999, "999"),
             (1_000, "1k"),
             (5_305, "5k"),
-            (124_500, "125k"),
-            (999_499, "999k"),
-            (999_500, "1M"),
+            (124_999, "124k"),
+            (999_999, "999k"),
             (1_000_000, "1M"),
-            (1_240_000, "1.2M"),
+            (1_299_999, "1.2M"),
         ] {
             assert_eq!(tokens(count), short, "{count}");
         }
