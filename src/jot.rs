@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use jot_claude_hooks::{Event, Output};
 use jot_proto::command::{self, Listing};
-use jot_proto::version::{self, VersionCheck};
 use jot_proto::{Brief, Effect, Inputs, Intent, Key, Records, Turn, VersionWarning, Waiting};
 use jot_store::Store;
 
@@ -65,17 +64,13 @@ impl Jot {
             pid,
             now: now.as_secs(),
             nanos: now.subsec_nanos(),
-        };
-        let check = VersionCheck {
-            pid,
             session_id: session_id.as_deref(),
-            now: inputs.now,
-            binary: VERSION,
-            plugin: self.plugin_version.as_deref(),
+            binary_version: VERSION,
+            plugin_version: self.plugin_version.as_deref(),
         };
         self.records()
             .and_then(|records| {
-                let plan = version::warn_once(intent.plan(&records, inputs), &records, check);
+                let plan = intent.plan(&records, inputs);
                 self.apply(&plan.effects)?;
                 Ok(plan.output)
             })

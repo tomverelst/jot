@@ -16,10 +16,12 @@
 //! blocked and `reason` tells the user the outcome, so no model turn runs.
 //!
 //! An [`Event`] becomes an [`Intent`], and [`Intent::plan`] turns it, every
-//! [`Records`] in the store and the run's [`Inputs`] (pid, time) into a
-//! [`Plan`]: the [`Effect`]s for the caller to apply and the [`Output`] to
-//! print. Every `/jot` command and every `/clear` prunes expired and corrupt
-//! records first, as the plan's first effects.
+//! [`Records`] in the store and the run's [`Inputs`] (pid, time, session,
+//! versions) into a [`Plan`]: the [`Effect`]s for the caller to apply and the
+//! [`Output`] to print. Every `/jot` command and every `/clear` prunes expired
+//! and corrupt records first, as the plan's first effects. Any event's plan
+//! ends with the warning that the binary and the plugin differ, once per
+//! session (see [`crate::version`]).
 
 use std::path::PathBuf;
 
@@ -31,6 +33,7 @@ use crate::brief::{Brief, BriefId, Turn, Waiting, is_expired};
 use crate::level::Level;
 use crate::record::{Effect, Key, Records};
 use crate::request::{COMMAND_NAMES, Request, brief_instructions};
+use crate::version::warn_once;
 
 /// Shown when the expansion carries no `prompt_id` to match its `Stop` by.
 const NO_PROMPT_ID: &str = "jot: this Claude Code sends no prompt_id with /jot, so the brief \
@@ -76,13 +79,20 @@ pub enum Intent {
 
 /// What a hook run brings besides the event and the records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Inputs {
+pub struct Inputs<'a> {
     /// The Claude Code process the hook runs for.
     pub pid: u32,
     /// The current time, in seconds since the Unix epoch.
     pub now: u64,
     /// Nanoseconds into the current second: entropy for a new brief's id.
     pub nanos: u32,
+    /// The session the event belongs to, when it names one.
+    pub session_id: Option<&'a str>,
+    /// The `jot` binary's own version.
+    pub binary_version: &'a str,
+    /// The version of the plugin running the hook, when its manifest could
+    /// be read.
+    pub plugin_version: Option<&'a str>,
 }
 
 /// What to do for one event: apply `effects` in order, then print `output`.
@@ -139,7 +149,7 @@ impl Intent {
 
     /// The plan for this intent over every record in the store.
     #[must_use]
-    pub fn plan(&self, records: &Records, inputs: Inputs) -> Plan {
+    pub fn plan(&self, records: &Records, inputs: Inputs<'_>) -> Plan {
         let mut effects = if self.prunes() {
             records.prune(inputs.now)
         } else {
@@ -147,14 +157,15 @@ impl Intent {
         };
         let plan = self.plan_after_prune(records, inputs);
         effects.extend(plan.effects);
-        Plan {
+        let plan = Plan {
             effects,
             output: plan.output,
-        }
+        };
+        warn_once(plan, records, inputs)
     }
 
     /// The plan, past any prune: records a prune removes are read as absent.
-    fn plan_after_prune(&self, records: &Records, inputs: Inputs) -> Plan {
+    fn plan_after_prune(&self, records: &Records, inputs: Inputs<'_>) -> Plan {
         let Inputs { pid, now, .. } = inputs;
         match self {
             Self::Ignore => Plan::default(),
@@ -295,9 +306,11 @@ fn finish(
     prompt_id: Option<&str>,
     session_id: &str,
     message: Option<&str>,
-    inputs: Inputs,
+    inputs: Inputs<'_>,
 ) -> Plan {
-    let Inputs { pid, now, nanos } = inputs;
+    let Inputs {
+        pid, now, nanos, ..
+    } = inputs;
     let turn = match records.pending(pid) {
         None => return Plan::default(),
         Some(Err(why)) => {
@@ -465,12 +478,19 @@ mod tests {
         }
     }
 
-    /// A run in process `PID` at `NOW`.
-    fn inputs() -> Inputs {
+    /// The version of both the binary and the plugin in `inputs()`.
+    const VERSION: &str = "0.1.0";
+
+    /// A run in process `PID` at `NOW`, in `SESSION`, with the binary and
+    /// the plugin at the same version.
+    fn inputs() -> Inputs<'static> {
         Inputs {
             pid: PID,
             now: NOW,
             nanos: NANOS,
+            session_id: Some(SESSION),
+            binary_version: VERSION,
+            plugin_version: Some(VERSION),
         }
     }
 

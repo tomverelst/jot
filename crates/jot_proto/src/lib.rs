@@ -14,8 +14,8 @@
 //! apply the plan's [`Effect`]s in order and print its output. On an error
 //! reading or applying, print what [`Intent::failure`] returns. The `jot ls`,
 //! `jot show` and `jot drop` commands in [`command`] take the records too.
-//! [`version::warn_once`] adds the warning that the `jot` binary and the
-//! plugin differ to a hook's plan. [`dirs`] picks where files are from the
+//! [`Inputs`] also carry the binary's and the plugin's versions: the plan
+//! warns once per session when they differ. [`dirs`] picks where files are from the
 //! environment the caller passes in.
 
 mod brief;
@@ -25,7 +25,7 @@ mod hook;
 mod level;
 mod record;
 mod request;
-pub mod version;
+mod version;
 
 pub use crate::brief::{Age, Brief, BriefId, InvalidId, Turn, Waiting};
 pub use crate::hook::{Inputs, Intent, Plan};
