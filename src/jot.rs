@@ -96,13 +96,14 @@ impl Jot {
         command::show(id, &self.records()?, self.clock.now().as_secs())
     }
 
-    /// `jot drop <id>`: delete the brief and every waiting pointer to it.
+    /// `jot drop <id>`: delete the brief and every live waiting pointer to it.
     ///
     /// # Errors
     ///
     /// When there is no such brief or the id is malformed.
     pub fn discard(&self, id: &str) -> Result<()> {
-        self.apply(&command::discard(id, &self.records()?)?)
+        let now = self.clock.now().as_secs();
+        self.apply(&command::discard(id, &self.records()?, now)?)
     }
 
     /// Every record in the store.

@@ -82,17 +82,17 @@ pub fn show(id: &str, records: &Records, now: u64) -> Result<Brief> {
 }
 
 /// `jot drop <id>`: delete the brief, expired, corrupt or not, if the store
-/// holds it, and every waiting pointer to it, as `/jot drop` does.
+/// holds it, and every live waiting pointer to it, as `/jot drop` does.
 ///
 /// # Errors
 ///
 /// When `id` is not a brief id, or the store holds no brief `id`.
-pub fn discard(id: &str, records: &Records) -> Result<Vec<Effect>> {
+pub fn discard(id: &str, records: &Records, now: u64) -> Result<Vec<Effect>> {
     let id: BriefId = id.parse()?;
     if records.brief(&id).is_none() {
         bail!(no_brief(&id));
     }
-    Ok(records.drop_brief(&id))
+    Ok(records.drop_brief(&id, now))
 }
 
 fn no_brief(id: &BriefId) -> String {
@@ -108,6 +108,9 @@ mod tests {
 
     const NOW: u64 = 1_800_000_000;
     const PID: u32 = 4242;
+    const OTHER_PID: u32 = 4343;
+    const THIRD_PID: u32 = 4444;
+    const EXPIRED_PID: u32 = 4545;
     const WORKTREE: &str = "/work/a";
     const OTHER_WORKTREE: &str = "/work/b";
     const OLDER_ID: &str = "old123";
@@ -168,7 +171,7 @@ mod tests {
             waiting: vec![
                 waiting_on(OLDER_ID, NOW),
                 Stored {
-                    id: PID + 1,
+                    id: OTHER_PID,
                     ..waiting_on(NEWER_ID, NOW - EXPIRY.as_secs())
                 },
             ],
@@ -181,7 +184,7 @@ mod tests {
             [
                 Effect::Remove(Key::Brief(id(CORRUPT_ID))),
                 Effect::Remove(Key::Brief(id(EXPIRED_ID))),
-                Effect::Remove(Key::Waiting(PID + 1)),
+                Effect::Remove(Key::Waiting(OTHER_PID)),
             ],
             "listing prunes"
         );
@@ -250,18 +253,17 @@ mod tests {
         };
         for held in [EXPIRED_ID, CORRUPT_ID] {
             assert_eq!(
-                discard(held, &records).unwrap(),
+                discard(held, &records, NOW).unwrap(),
                 [Effect::Remove(Key::Brief(id(held)))]
             );
         }
-        let err = discard(OLDER_ID, &records).unwrap_err();
+        let err = discard(OLDER_ID, &records, NOW).unwrap_err();
         assert!(err.to_string().starts_with("no brief"), "{err}");
-        assert!(discard("../etc", &records).is_err());
+        assert!(discard("../etc", &records, NOW).is_err());
     }
 
     #[test]
-    fn discard_removes_every_waiting_pointer_to_the_brief() {
-        let other_pid = PID + 1;
+    fn discard_removes_every_live_waiting_pointer_to_the_brief() {
         let records = Records {
             briefs: vec![
                 stored(&brief(OLDER_ID, WORKTREE, NOW)),
@@ -270,24 +272,36 @@ mod tests {
             waiting: vec![
                 waiting_on(OLDER_ID, NOW),
                 Stored {
-                    id: other_pid,
+                    id: OTHER_PID,
                     ..waiting_on(OLDER_ID, NOW)
                 },
                 Stored {
-                    id: other_pid + 1,
+                    id: THIRD_PID,
                     ..waiting_on(NEWER_ID, NOW)
+                },
+                Stored {
+                    id: EXPIRED_PID,
+                    ..waiting_on(OLDER_ID, NOW - EXPIRY.as_secs())
                 },
             ],
             ..Records::default()
         };
+        let effects = discard(OLDER_ID, &records, NOW).unwrap();
         assert_eq!(
-            discard(OLDER_ID, &records).unwrap(),
+            effects,
             [
                 Effect::Remove(Key::Waiting(PID)),
-                Effect::Remove(Key::Waiting(other_pid)),
+                Effect::Remove(Key::Waiting(OTHER_PID)),
                 Effect::Remove(Key::Brief(id(OLDER_ID))),
-            ],
+            ]
+        );
+        assert!(
+            !effects.contains(&Effect::Remove(Key::Waiting(THIRD_PID))),
             "a pointer to another brief stays"
+        );
+        assert!(
+            !effects.contains(&Effect::Remove(Key::Waiting(EXPIRED_PID))),
+            "an expired pointer is already absent; a prune removes it"
         );
     }
 }

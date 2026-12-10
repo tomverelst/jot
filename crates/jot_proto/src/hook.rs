@@ -228,7 +228,7 @@ impl Intent {
                         "jot: dropped brief {}; the next /clear is a normal clear.",
                         waiting.id
                     ))),
-                    effects: records.drop_brief(&waiting.id),
+                    effects: records.drop_brief(&waiting.id, now),
                 },
                 None => blocked("jot: no brief is waiting; the next /clear is a normal clear."),
             },
@@ -909,6 +909,37 @@ mod tests {
             Some(Output::block(format!(
                 "jot: dropped brief {OLDER_BRIEF_ID}; the next /clear is a normal clear."
             )))
+        );
+    }
+
+    #[test]
+    fn drop_removes_every_pointer_to_the_brief_and_prunes_expired_ones() {
+        let expired_pid = OTHER_PID + 1;
+        let mut records = waiting_on(waiting(OLDER_BRIEF_ID), vec![brief(OLDER_BRIEF_ID, NOW)]);
+        records.waiting.extend([
+            Stored {
+                id: OTHER_PID,
+                record: Ok(waiting(OLDER_BRIEF_ID)),
+            },
+            Stored {
+                id: expired_pid,
+                record: Ok(Waiting {
+                    created: NOW - EXPIRY.as_secs(),
+                    ..waiting(OLDER_BRIEF_ID)
+                }),
+            },
+        ]);
+        let plan = Intent::from_event(Event::UserPromptExpansion(expansion("drop")))
+            .plan(&records, inputs());
+        assert_eq!(
+            plan.effects,
+            [
+                Effect::Remove(Key::Waiting(expired_pid)),
+                Effect::Remove(Key::Waiting(PID)),
+                Effect::Remove(Key::Waiting(OTHER_PID)),
+                Effect::Remove(Key::Brief(id(OLDER_BRIEF_ID))),
+            ],
+            "the prune removes the expired pointer once, the drop the live ones"
         );
     }
 
