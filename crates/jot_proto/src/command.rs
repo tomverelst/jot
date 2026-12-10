@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 
 use crate::brief::{Brief, BriefId, is_expired};
-use crate::record::{Effect, Key, Records};
+use crate::record::{Effect, Records};
 
 /// What `jot ls` returns: the briefs written in one folder, newest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,17 +82,17 @@ pub fn show(id: &str, records: &Records, now: u64) -> Result<Brief> {
 }
 
 /// `jot drop <id>`: delete the brief, expired, corrupt or not, if the store
-/// holds it.
+/// holds it, and every waiting pointer to it, as `/jot drop` does.
 ///
 /// # Errors
 ///
 /// When `id` is not a brief id, or the store holds no brief `id`.
-pub fn discard(id: &str, records: &Records) -> Result<Effect> {
+pub fn discard(id: &str, records: &Records) -> Result<Vec<Effect>> {
     let id: BriefId = id.parse()?;
     if records.brief(&id).is_none() {
         bail!(no_brief(&id));
     }
-    Ok(Effect::Remove(Key::Brief(id)))
+    Ok(records.drop_brief(&id))
 }
 
 fn no_brief(id: &BriefId) -> String {
@@ -104,7 +104,7 @@ mod tests {
     use super::*;
     use crate::brief::{EXPIRY, Waiting};
     use crate::level::Level;
-    use crate::record::Stored;
+    use crate::record::{Key, Stored};
 
     const NOW: u64 = 1_800_000_000;
     const PID: u32 = 4242;
@@ -251,11 +251,43 @@ mod tests {
         for held in [EXPIRED_ID, CORRUPT_ID] {
             assert_eq!(
                 discard(held, &records).unwrap(),
-                Effect::Remove(Key::Brief(id(held)))
+                [Effect::Remove(Key::Brief(id(held)))]
             );
         }
         let err = discard(OLDER_ID, &records).unwrap_err();
         assert!(err.to_string().starts_with("no brief"), "{err}");
         assert!(discard("../etc", &records).is_err());
+    }
+
+    #[test]
+    fn discard_removes_every_waiting_pointer_to_the_brief() {
+        let other_pid = PID + 1;
+        let records = Records {
+            briefs: vec![
+                stored(&brief(OLDER_ID, WORKTREE, NOW)),
+                stored(&brief(NEWER_ID, WORKTREE, NOW)),
+            ],
+            waiting: vec![
+                waiting_on(OLDER_ID, NOW),
+                Stored {
+                    id: other_pid,
+                    ..waiting_on(OLDER_ID, NOW)
+                },
+                Stored {
+                    id: other_pid + 1,
+                    ..waiting_on(NEWER_ID, NOW)
+                },
+            ],
+            ..Records::default()
+        };
+        assert_eq!(
+            discard(OLDER_ID, &records).unwrap(),
+            [
+                Effect::Remove(Key::Waiting(PID)),
+                Effect::Remove(Key::Waiting(other_pid)),
+                Effect::Remove(Key::Brief(id(OLDER_ID))),
+            ],
+            "a pointer to another brief stays"
+        );
     }
 }

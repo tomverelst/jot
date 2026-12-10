@@ -228,10 +228,7 @@ impl Intent {
                         "jot: dropped brief {}; the next /clear is a normal clear.",
                         waiting.id
                     ))),
-                    effects: vec![
-                        Effect::Remove(Key::Waiting(pid)),
-                        Effect::Remove(Key::Brief(waiting.id.clone())),
-                    ],
+                    effects: records.drop_brief(&waiting.id),
                 },
                 None => blocked("jot: no brief is waiting; the next /clear is a normal clear."),
             },

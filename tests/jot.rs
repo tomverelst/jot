@@ -5,7 +5,7 @@ use std::path::Path;
 
 use jot::{Clock, Jot, run_hook};
 use jot_claude_hooks::{Decision, Event, Output};
-use jot_proto::Level;
+use jot_proto::{Level, Waiting};
 use jot_store::Store;
 use serde_json::{Value, json};
 
@@ -158,6 +158,22 @@ fn drop_blocks_and_discards_the_waiting_brief() {
     );
     assert!(jot.show(&id).is_err());
     assert_eq!(jot.hook(PID, event(SESSION_START_CLEAR)).unwrap(), None);
+}
+
+#[test]
+fn cli_drop_removes_the_waiting_pointer_to_the_brief() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path());
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    let id = jot_and_stop(&jot, PID);
+    assert_eq!(
+        store.list::<Waiting>().unwrap().len(),
+        1,
+        "the stop points at it"
+    );
+
+    jot.discard(&id).unwrap();
+    assert_eq!(store.list::<Waiting>().unwrap(), []);
 }
 
 #[test]

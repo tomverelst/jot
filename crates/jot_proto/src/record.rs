@@ -20,7 +20,7 @@
 //!
 //! - Written by the `Stop` of the `/jot` turn, from its `last_assistant_message`, under the first free id of [`BriefId::candidates`].
 //! - Read by `/clear` (to load it), `/jot load <id>` (to check it exists and is unexpired), `jot ls`, `jot show <id>`, `jot drop <id>` (to check the store holds it), and the saving `Stop`, whose new id must differ from every stored brief's ([`Records::free_id`]).
-//! - Deleted by `/jot drop` (the brief this process waits on), `jot drop <id>`, and a prune.
+//! - Deleted by `/jot drop` (the brief this process waits on), `jot drop <id>`, and a prune; both drops also remove every `waiting/<pid>` that points at it.
 //!   `/clear` does not delete it, so `jot ls` still lists it and `/jot load <id>` can bring it back.
 //!
 //! ## `pending/<pid>`
@@ -33,8 +33,8 @@
 //! ## `waiting/<pid>`
 //!
 //! - Written by the `Stop` that saves a brief, and by `/jot load <id>`.
-//! - Read by `/clear`, `/jot drop`, and `jot ls`, which marks the briefs a process waits on.
-//! - Deleted by `/clear` (so a brief loads once), `/jot drop`, and a prune.
+//! - Read by `/clear`, `/jot drop`, `jot drop <id>`, and `jot ls`, which marks the briefs a process waits on.
+//! - Deleted by `/clear` (so a brief loads once), a prune, and the dropping of the brief it points at: `/jot drop` and `jot drop <id>` remove every pointer to the brief they delete, so no `/clear` looks for a brief that is gone.
 //!
 //! ## `warned/<pid>`
 //!
@@ -63,17 +63,11 @@
 //! # Expiry and pruning
 //!
 //! Every record expires 48 hours after its `created` time ([`EXPIRY`](crate::brief::EXPIRY)).
-//! The plans read an expired record as absent, with two exceptions: `jot drop <id>` deletes a brief the store holds even when it is expired or corrupt, and a new brief's id skips the ids of every stored brief, expired or corrupt ones too.
+//! The plans read an expired record as absent, with three exceptions: `jot drop <id>` deletes a brief the store holds even when it is expired or corrupt, both drops remove every pointer to the dropped brief whatever its age, and a new brief's id skips the ids of every stored brief, expired or corrupt ones too.
 //! A prune ([`Records::prune`]) removes every expired or corrupt record of all four kinds.
 //! Each record expires on its own clock: a brief a process waits on goes when the brief expires, whatever the pointer's age.
 //! A prune runs first on every `/jot` command, on every `/clear`, and on `jot ls`; in a hook its removals are the plan's first effects.
 //! It never runs on `Stop`, which fires after every turn, nor on `jot show` or `jot drop`.
-//!
-//! # Known quirk
-//!
-//! `jot drop <id>` deletes the brief but leaves any `waiting/<pid>` that points at it.
-//! The next `/clear` in that process finds no brief, removes the pointer and loads nothing, so it is a normal clear.
-//! `/jot drop` has no such gap: it removes the pointer and the brief together.
 
 use std::fmt;
 use std::str::FromStr;
@@ -277,6 +271,25 @@ impl Records {
     /// The waiting pointer of `pid` when it is readable and unexpired.
     pub(crate) fn live_waiting(&self, pid: u32, now: u64) -> Option<&Waiting> {
         live(self.waiting(pid), now)
+    }
+
+    /// Deletes brief `id` and every waiting pointer to it, so no `/clear`
+    /// looks for a brief that is gone. `/jot drop` and `jot drop <id>` both
+    /// drop a brief this way.
+    pub(crate) fn drop_brief(&self, id: &BriefId) -> Vec<Effect> {
+        let mut effects: Vec<Effect> = self
+            .waiting
+            .iter()
+            .filter(|stored| {
+                stored
+                    .record
+                    .as_ref()
+                    .is_ok_and(|waiting| waiting.id == *id)
+            })
+            .map(|stored| Effect::Remove(Key::Waiting(stored.id)))
+            .collect();
+        effects.push(Effect::Remove(Key::Brief(id.clone())));
+        effects
     }
 
     /// The first of [`BriefId::candidates`] no stored brief has, readable or
