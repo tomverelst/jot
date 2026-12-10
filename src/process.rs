@@ -57,7 +57,7 @@ pub fn start_time(pid: u32) -> Result<StartTime> {
 )]
 pub fn start_time(pid: u32) -> Result<StartTime> {
     use std::ffi::{c_int, c_void};
-    use std::mem::{MaybeUninit, size_of};
+    use std::mem::size_of;
 
     use anyhow::{Context, bail};
     use libc::{PROC_PIDTBSDINFO, proc_bsdinfo, proc_pidinfo};
@@ -66,17 +66,20 @@ pub fn start_time(pid: u32) -> Result<StartTime> {
 
     let os_pid = c_int::try_from(pid).with_context(|| format!("pid {pid} is out of range"))?;
     let size = c_int::try_from(size_of::<proc_bsdinfo>()).context("proc_bsdinfo is too large")?;
-    let mut info = MaybeUninit::<proc_bsdinfo>::uninit();
-    // SAFETY: `info` is valid for writes of `size` bytes, the size of
-    // `proc_bsdinfo`, which is what `PROC_PIDTBSDINFO` writes.
-    let written = unsafe {
-        proc_pidinfo(
+    // SAFETY: `proc_bsdinfo` is plain integers and byte arrays, for which all
+    // zeroes is a valid value. The pointer to `info` lives only for the call,
+    // and is valid for writes of `size` bytes, the size of `proc_bsdinfo`,
+    // which is what `PROC_PIDTBSDINFO` writes.
+    let (info, written) = unsafe {
+        let mut info: proc_bsdinfo = std::mem::zeroed();
+        let written = proc_pidinfo(
             os_pid,
             PROC_PIDTBSDINFO,
             0,
-            info.as_mut_ptr().cast::<c_void>(),
+            (&raw mut info).cast::<c_void>(),
             size,
-        )
+        );
+        (info, written)
     };
     if written != size {
         bail!(
@@ -84,8 +87,6 @@ pub fn start_time(pid: u32) -> Result<StartTime> {
             std::io::Error::last_os_error()
         );
     }
-    // SAFETY: `proc_pidinfo` wrote the whole of `info`: it returned its size.
-    let info = unsafe { info.assume_init() };
     Ok(StartTime::new(
         info.pbi_start_tvsec
             .saturating_mul(MICROS_PER_SEC)

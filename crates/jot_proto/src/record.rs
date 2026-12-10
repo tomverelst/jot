@@ -71,6 +71,7 @@
 //! - When the hook cannot read the start time, no pointer can be proven to be this process's: the `Stop` saves the brief but points no `/clear` at it, `/jot load <id>` sets nothing, `/jot drop` drops nothing, and `/clear` removes the pointer without loading it; each tells the user why, and the brief stays for `jot show <id>`.
 //! - A pointer written before pointers held a start time does not parse: like any corrupt record it is read as absent and a prune removes it, and its brief stays for `/jot load <id>`.
 //!   It cannot be told from an earlier process's, so loading it would risk exactly the mistake the start time prevents.
+//!   So upgrading to a `jot` with start times drops any brief waiting at the time: the next `/clear` is a normal clear, and `/jot load <id>` makes the brief the waiting one again.
 //! - The pending turn needs no start time: the `Stop` saves it only when its `prompt_id`, unique to one prompt, is the one that stopped, so a later process's `Stop` only removes it.
 //! - The version warning needs none either: it covers only the session it names, and a later process runs other sessions, so it is warned as if no record were there.
 //!
