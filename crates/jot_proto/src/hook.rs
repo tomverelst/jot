@@ -1,27 +1,17 @@
 //! What `jot` does on `UserPromptExpansion`, `Stop` and `SessionStart`.
 //!
-//! The loop:
+//! Each [`Event`] becomes an [`Intent`]:
 //!
-//! 1. `/jot [level] [note]` expands: the plan begins a turn under its
-//!    `prompt_id`, and `additionalContext` gives the model the level, its word
-//!    limit and the note to keep.
-//! 2. That turn stops: the `Stop` payload carries the same `prompt_id`, so its
-//!    `last_assistant_message` is saved as the brief and set waiting for this
-//!    Claude process. Every other turn's `Stop` finds no pending turn, or
-//!    another one, and saves nothing.
-//! 3. `/clear` fires `SessionStart` with `source: clear` in the same process:
-//!    the waiting brief goes in as `additionalContext`.
+//! - `/jot [level] [note]` expands: [`Intent::Write`], and `additionalContext` gives the model the level, its word limit and the note to keep.
+//! - `/jot drop` and `/jot load <id>` expand: [`Intent::Drop`] and [`Intent::Load`] (or [`Intent::LoadWithoutId`]), answered here; the expansion is blocked and `reason` tells the user the outcome, so no model turn runs.
+//! - Any turn stops: [`Intent::Finish`], which saves the brief only when it is the `/jot` turn.
+//! - `SessionStart` with `source: clear`: [`Intent::LoadAfterClear`], and the waiting brief goes in as `additionalContext`.
+//! - Anything else: [`Intent::Ignore`].
 //!
-//! `/jot drop` and `/jot load <id>` are answered here: the expansion is
-//! blocked and `reason` tells the user the outcome, so no model turn runs.
+//! The lifecycle from `/jot` through `Stop` to `/clear`, the records each step writes, reads and deletes, and when they expire and are pruned are described once, in [`crate::record`].
 //!
-//! An [`Event`] becomes an [`Intent`], and [`Intent::plan`] turns it, every
-//! [`Records`] in the store and the run's [`Inputs`] (pid, time, versions)
-//! into a [`Plan`]: the [`Effect`]s for the caller to apply and the
-//! [`Output`] to print. Every `/jot` command and every `/clear` prunes expired
-//! and corrupt records first, as the plan's first effects. Any event's plan
-//! ends with the warning that the binary and the plugin differ, once per
-//! session (see [`crate::version`]).
+//! [`Intent::plan`] turns an intent, every [`Records`] in the store and the run's [`Inputs`] (pid, time, versions) into a [`Plan`]: the [`Effect`]s for the caller to apply, in order, and the [`Output`] to print.
+//! A plan can end with the warning that the binary and the plugin differ (see [`crate::version`]).
 
 use std::path::PathBuf;
 

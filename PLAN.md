@@ -95,7 +95,7 @@ jot install   # optional, for the meter
 - [x] `jot hook` on `UserPromptExpansion`: parse level and note, pass the size limit to the model
 - [x] `jot hook` on `Stop`: save `last_assistant_message` as the brief
 - [x] `jot hook` on `SessionStart` (`source: clear`): inject the brief as `additionalContext`
-- [x] Store: `~/.claude/jot`, keyed by worktree and Claude pid, 48h expiry
+- [x] Store: `~/.claude/jot`, briefs keyed by id; pending turns, waiting pointers and version warnings keyed by Claude pid; 48h expiry (see `crates/jot_proto/src/record.rs`)
 - [x] Store root: `$JOT_DIR`, else `$CLAUDE_CONFIG_DIR/jot`, else `$HOME/.claude/jot`; the order is wired in `src/main.rs` as `jot_proto::dirs` candidates
 - [x] `/jot drop` and `/jot load <id>` handled in the hook, no model turn
 - [x] CLI: `jot ls`, `jot show <id>`, `jot drop <id>`
