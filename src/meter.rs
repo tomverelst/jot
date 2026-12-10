@@ -36,21 +36,27 @@ pub fn read_context_use(mut input: impl Read) -> Result<Option<ContextUse>> {
     Ok(meter::measure(&status, transcript.as_deref()))
 }
 
-/// The whole lines in the last `limit` bytes of the file at `path`, or
-/// `None` when it does not exist yet, as at the start of a session. A line
-/// torn mid-character reads as replacement characters rather than failing.
+/// The last `limit` bytes of the file at `path` as it was when opened, from
+/// the first line that starts in them, or `None` when it does not exist
+/// yet, as at the start of a session. The last line may be half-written,
+/// which the transcript parser skips; a line torn mid-character reads as
+/// replacement characters rather than failing.
 fn read_tail(path: &Path, limit: u64) -> Result<Option<String>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    let start = file.metadata()?.len().saturating_sub(limit);
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(limit);
     // From the byte before `start`, so that a line starting at `start` is
     // kept: everything up to the first newline is a partial line.
-    file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+    let from = start.saturating_sub(1);
+    file.seek(SeekFrom::Start(from))?;
+    // Up to the length measured above: what Claude Code appends meanwhile
+    // is left for the next run.
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    file.take(len - from).read_to_end(&mut bytes)?;
     let whole_lines = if start == 0 {
         bytes.as_slice()
     } else {

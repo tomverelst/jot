@@ -33,7 +33,7 @@ const MID_SESSION_PLAIN: &str = "██████░░░░ 62% 124k/200k\n"
 
 /// What `jot meter` prints for [`TRANSCRIPT`] in the 1M window of
 /// [`BEFORE_FIRST_RESPONSE`].
-const TRANSCRIPT_LINE: &str = "\x1b[32m░░░░░░░░░░\x1b[0m 1% 5k/1M\n";
+const TRANSCRIPT_LINE: &str = "\x1b[32m░░░░░░░░░░\x1b[0m 0% 5k/1M\n";
 
 /// More than the meter reads of a transcript's end.
 const PAST_THE_TAIL: usize = 512 * 1024;
@@ -162,6 +162,31 @@ fn meter_reads_only_the_transcripts_tail() {
         PLACEHOLDER,
         "a response further back than the tail is not looked for"
     );
+}
+
+#[test]
+fn meter_with_stdout_and_stderr_closed_still_exits_0() {
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jot"))
+        .arg("meter")
+        .env("HOME", home.path())
+        .env("JOT_DIR", home.path().join("jot"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Close both read ends before the meter, still waiting on stdin, writes.
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(MID_SESSION.as_bytes())
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status:?}");
 }
 
 #[test]

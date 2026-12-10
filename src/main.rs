@@ -133,15 +133,19 @@ fn main() -> Result<()> {
             build()?.discard(&id)?;
             writeln!(out, "Dropped brief {id}.")?;
         }
-        Command::Meter => match jot::read_context_use(io::stdin().lock()) {
-            Ok(context) => {
-                let colours = meter_colours(std::env::var_os(NO_COLOR_ENV).as_deref());
-                cli::write_meter(&mut out, context.as_ref(), colours)?;
-            }
+        Command::Meter => {
+            let colours = meter_colours(std::env::var_os(NO_COLOR_ENV).as_deref());
+            let shown = jot::read_context_use(io::stdin().lock()).and_then(|context| {
+                cli::write_meter(&mut out, context.as_ref(), colours)
+                    .context("writing the status line")
+            });
             // An empty status line, with the reason in `claude --debug`: a
-            // status line never shows an error.
-            Err(err) => eprintln!("jot meter: {err:#}"),
-        },
+            // status line never shows an error, and exits 0, even when
+            // stderr is closed too.
+            if let Err(err) = shown {
+                writeln!(io::stderr(), "jot meter: {err:#}").ok();
+            }
+        }
         stub @ (Command::Install | Command::Uninstall) => {
             bail!("`jot {}` is not implemented yet", stub.name())
         }
