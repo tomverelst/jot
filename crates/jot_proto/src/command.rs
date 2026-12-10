@@ -25,7 +25,9 @@ pub struct Listing {
 pub struct ListedBrief {
     /// The brief.
     pub brief: Brief,
-    /// Whether some Claude process loads it on its next `/clear`.
+    /// Whether an unexpired waiting pointer points at it. The process that
+    /// set the pointer may have exited, and a `/clear` loads it only in that
+    /// process, so this does not promise that any `/clear` will.
     pub waiting: bool,
 }
 

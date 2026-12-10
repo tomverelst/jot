@@ -218,21 +218,44 @@ pub struct Turn {
     pub created: u64,
 }
 
-/// When a process started, as the operating system reports it: clock ticks
-/// after boot on Linux, microseconds after the Unix epoch on macOS.
+/// When a process started, as the operating system reports it: on macOS,
+/// microseconds after the Unix epoch; on Linux, clock ticks after boot, with
+/// the id of that boot.
 ///
 /// The operating system reuses pids, but not a pid and a start time together,
-/// so the two name one process. The value means nothing across platforms; it is
-/// only compared with another read for the same pid on the same machine.
+/// so the two name one process. A clock that restarts at boot repeats its
+/// values after a reboot, so a start time on one holds the boot's id too: the
+/// same pid and ticks in another boot are another process. The value means
+/// nothing across platforms; it is only compared, whole, with another read for
+/// the same pid on the same machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct StartTime(u64);
+pub struct StartTime {
+    /// The boot whose clock `start` is on, or `None` for a clock that runs on
+    /// across boots.
+    boot_id: Option<u128>,
+    /// When the process started, on that clock.
+    start: u64,
+}
 
 impl StartTime {
-    /// The start time the operating system reported as `raw`.
+    /// A start of `start` on a clock that runs on across boots, as macOS's
+    /// microseconds after the Unix epoch.
     #[must_use]
-    pub const fn new(raw: u64) -> Self {
-        Self(raw)
+    pub const fn new(start: u64) -> Self {
+        Self {
+            boot_id: None,
+            start,
+        }
+    }
+
+    /// A start of `start` on a clock that restarts at boot, as Linux's clock
+    /// ticks, in the boot `boot_id`.
+    #[must_use]
+    pub const fn since_boot(boot_id: u128, start: u64) -> Self {
+        Self {
+            boot_id: Some(boot_id),
+            start,
+        }
     }
 }
 
@@ -343,7 +366,7 @@ mod tests {
 
     #[test]
     fn a_stored_record_with_a_bad_id_does_not_parse() {
-        let waiting = r#"{"id":"../etc","process_started":1,"created":1}"#;
+        let waiting = r#"{"id":"../etc","process_started":{"start":1},"created":1}"#;
         assert!(serde_json::from_str::<Waiting>(waiting).is_err());
     }
 
@@ -354,8 +377,20 @@ mod tests {
     fn a_pointer_without_a_start_time_does_not_parse() {
         let before_start_times = r#"{"id":"abc123","created":1}"#;
         assert!(serde_json::from_str::<Waiting>(before_start_times).is_err());
-        let with_start_time = r#"{"id":"abc123","process_started":1,"created":1}"#;
+        let with_start_time = r#"{"id":"abc123","process_started":{"start":1},"created":1}"#;
         assert!(serde_json::from_str::<Waiting>(with_start_time).is_ok());
+    }
+
+    /// The same ticks after boot in two boots are two processes.
+    #[test]
+    fn a_start_time_holds_its_boot_and_round_trips() {
+        let boot_id = u128::MAX - 1;
+        let ticks = 8_000_000;
+        let started = StartTime::since_boot(boot_id, ticks);
+        assert_ne!(started, StartTime::since_boot(boot_id - 1, ticks));
+        assert_ne!(started, StartTime::new(ticks));
+        let json = serde_json::to_string(&started).unwrap();
+        assert_eq!(serde_json::from_str::<StartTime>(&json).unwrap(), started);
     }
 
     #[test]

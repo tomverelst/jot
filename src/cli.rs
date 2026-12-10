@@ -6,7 +6,8 @@ use jot_proto::command::{ListedBrief, Listing};
 use jot_proto::meter::ContextUse;
 
 /// The legend `jot ls` adds when a brief in it is waiting.
-const WAITING_LEGEND: &str = "* waiting: the next /clear in its Claude session loads it.";
+const WAITING_LEGEND: &str =
+    "* waiting: the next /clear in the Claude Code that set it loads it, if that one still runs.";
 
 /// `jot ls`: one line per brief (a `*` when it is waiting, id, age, level,
 /// summary) and the legend when one waits, or a line saying there are none.

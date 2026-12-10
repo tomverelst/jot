@@ -64,7 +64,7 @@
 //! # Pid reuse
 //!
 //! A pid names one live process, but once that process exits the operating system may give the pid to a new one, which may be another Claude Code session in another project.
-//! The pid and the start time of the process together name one process, so a waiting pointer holds the start time of the process that set it ([`Waiting::process_started`]), and a hook gets the start time of the process it runs for ([`Inputs::process_started`](crate::Inputs::process_started)).
+//! The pid and the start time of the process together name one process (on Linux, where the start time counts clock ticks from boot, the start time holds the boot's id too, so a reboot within the 48 hours does not repeat it), so a waiting pointer holds the start time of the process that set it ([`Waiting::process_started`]), and a hook gets the start time of the process it runs for ([`Inputs::process_started`](crate::Inputs::process_started)).
 //!
 //! - `/clear` loads the brief only when the two are equal; a pointer an earlier process left is removed unloaded, so the new session's `/clear` is a normal clear.
 //!   `/jot drop` finds no brief waiting and drops nothing.

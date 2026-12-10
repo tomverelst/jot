@@ -455,7 +455,13 @@ fn finish(
     };
     let Some(process_started) = process_started else {
         return Plan {
-            effects: vec![finish_turn, Effect::SaveBrief(brief)],
+            // A pointer this pid had goes: it points at an older brief, or
+            // an earlier process's, which a later `/clear` must not load.
+            effects: vec![
+                finish_turn,
+                Effect::SaveBrief(brief),
+                Effect::Remove(Key::Waiting(pid)),
+            ],
             output: Some(Output::message(format!(
                 "jot: saved brief {id}, but /clear will not load it: {UNKNOWN_START}. \
                  `jot show {id}` prints it."
@@ -487,9 +493,9 @@ fn finish(
 /// unknown, so does any pointer, and the user is told.
 fn load_after_clear(records: &Records, inputs: Inputs<'_>) -> Plan {
     let Inputs { pid, now, .. } = inputs;
-    let Some(pointer) = records.live_waiting(pid, now) else {
+    if records.live_waiting(pid, now).is_none() {
         return Plan::default();
-    };
+    }
     let clear_pointer = vec![Effect::Remove(Key::Waiting(pid))];
     let waiting = match own_waiting(records, inputs) {
         Ok(Some(waiting)) => waiting,
@@ -502,9 +508,10 @@ fn load_after_clear(records: &Records, inputs: Inputs<'_>) -> Plan {
         Err(StartTimeUnknown) => {
             return Plan {
                 effects: clear_pointer,
+                // No id: the pointer may be another session's.
                 output: Some(Output::message(format!(
-                    "jot: brief {id} was not loaded: {UNKNOWN_START}. `jot show {id}` prints it.",
-                    id = pointer.id
+                    "jot: no waiting brief was loaded: {UNKNOWN_START}. `jot ls` lists this \
+                     folder's briefs."
                 ))),
             };
         }
@@ -967,9 +974,10 @@ mod tests {
         assert_eq!(
             output.system_message,
             Some(format!(
-                "jot: brief {OLDER_BRIEF_ID} was not loaded: {UNKNOWN_START}. `jot show \
-                 {OLDER_BRIEF_ID}` prints it."
-            ))
+                "jot: no waiting brief was loaded: {UNKNOWN_START}. `jot ls` lists this folder's \
+                 briefs."
+            )),
+            "no brief id: the pointer may be another session's"
         );
         assert_eq!(
             Intent::from_event(clear()).plan(&Records::default(), start_unknown()),
@@ -979,15 +987,23 @@ mod tests {
     }
 
     #[test]
-    fn stop_with_its_start_time_unknown_saves_the_brief_but_sets_no_pointer() {
-        let plan = Intent::from_event(Event::Stop(stop())).plan(&pending(turn()), start_unknown());
+    fn stop_with_its_start_time_unknown_saves_the_brief_and_clears_the_older_pointer() {
+        let mut records = pending(turn());
+        records.briefs = vec![stored_brief(brief(OLDER_BRIEF_ID, NOW))];
+        records.waiting = waiting_on(waiting(OLDER_BRIEF_ID), Vec::new()).waiting;
+        let plan = Intent::from_event(Event::Stop(stop())).plan(&records, start_unknown());
         let saved = Brief {
             id: new_id(),
             ..brief(OLDER_BRIEF_ID, NOW)
         };
         assert_eq!(
             plan.effects,
-            [Effect::Remove(Key::Pending(PID)), Effect::SaveBrief(saved)]
+            [
+                Effect::Remove(Key::Pending(PID)),
+                Effect::SaveBrief(saved),
+                Effect::Remove(Key::Waiting(PID)),
+            ],
+            "no pointer to the new brief, and none left to the older one"
         );
         assert_eq!(
             plan.output.unwrap().system_message,

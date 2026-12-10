@@ -2,7 +2,7 @@
 //!
 //! The operating system reuses pids, so a pid alone may name a process that
 //! has since exited; with its start time it names one process. Reading the
-//! start time costs one file read on Linux and one system call on macOS, with
+//! start time costs two file reads on Linux and one system call on macOS, with
 //! no child process, as it runs on every hook.
 
 use anyhow::Result;
@@ -29,20 +29,25 @@ impl ClaudeProcess {
     }
 }
 
-/// When process `pid` started.
+/// When process `pid` started: clock ticks after boot, and the boot's id,
+/// since the ticks start again at every boot.
 ///
 /// # Errors
 ///
-/// When there is no such process, or the operating system will not say.
+/// When there is no such process, or the start or the boot cannot be read.
 #[cfg(target_os = "linux")]
 pub fn start_time(pid: u32) -> Result<StartTime> {
     use anyhow::Context;
 
+    /// A random id the kernel picks at each boot.
+    const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
+
     let path = format!("/proc/{pid}/stat");
     let stat = std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
-    linux_start_ticks(&stat)
-        .map(StartTime::new)
-        .with_context(|| format!("parsing {path}"))
+    let ticks = linux_start_ticks(&stat).with_context(|| format!("parsing {path}"))?;
+    let boot = std::fs::read_to_string(BOOT_ID).with_context(|| format!("reading {BOOT_ID}"))?;
+    let boot_id = linux_boot_id(&boot).with_context(|| format!("parsing {BOOT_ID}"))?;
+    Ok(StartTime::since_boot(boot_id, ticks))
 }
 
 /// When process `pid` started.
@@ -128,6 +133,23 @@ fn linux_start_ticks(stat: &str) -> Result<u64> {
         .with_context(|| format!("`{ticks}` is not a start time"))
 }
 
+/// The UUID in `/proc/sys/kernel/random/boot_id`, as a number.
+#[cfg(any(target_os = "linux", test))]
+fn linux_boot_id(text: &str) -> Result<u128> {
+    use anyhow::{Context, ensure};
+
+    /// Hex digits in a UUID.
+    const UUID_DIGITS: usize = 32;
+
+    let digits: String = text.trim().chars().filter(|c| *c != '-').collect();
+    ensure!(
+        digits.len() == UUID_DIGITS && digits.chars().all(|c| c.is_ascii_hexdigit()),
+        "`{}` is not a UUID",
+        text.trim()
+    );
+    u128::from_str_radix(&digits, 16).with_context(|| format!("`{}` is not a UUID", text.trim()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,13 +185,21 @@ mod tests {
         assert_eq!(ClaudeProcess::of(pid).started, Some(first));
     }
 
+    /// A boot id as the kernel writes it, and the number it stands for.
+    const BOOT_ID: &str = "0f3c2b1a-9d8e-4f7a-b6c5-d4e3f2a1b0c9\n";
+    const BOOT_ID_NUMBER: u128 = 0x0f3c_2b1a_9d8e_4f7a_b6c5_d4e3_f2a1_b0c9;
+
     #[test]
-    fn the_parent_started_at_another_time() {
-        let parent = std::os::unix::process::parent_id();
-        assert_ne!(
-            start_time(parent).unwrap(),
-            start_time(std::process::id()).unwrap()
-        );
+    fn linux_boot_id_is_the_uuid_as_a_number() {
+        assert_eq!(linux_boot_id(BOOT_ID).unwrap(), BOOT_ID_NUMBER);
+        for garbled in [
+            "",
+            "not-a-uuid",
+            "0f3c2b1a-9d8e-4f7a-b6c5",
+            "0f3c2b1a-9d8e-4f7a-b6c5-d4e3f2a1b0cz",
+        ] {
+            assert!(linux_boot_id(garbled).is_err(), "{garbled:?}");
+        }
     }
 
     #[test]
