@@ -96,13 +96,14 @@ impl Jot {
         command::show(id, &self.records()?, self.clock.now().as_secs())
     }
 
-    /// `jot drop <id>`: delete the brief.
+    /// `jot drop <id>`: delete the brief and every live waiting pointer to it.
     ///
     /// # Errors
     ///
     /// When there is no such brief or the id is malformed.
     pub fn discard(&self, id: &str) -> Result<()> {
-        self.apply(&[command::discard(id, &self.records()?)?])
+        let now = self.clock.now().as_secs();
+        self.apply(&command::discard(id, &self.records()?, now)?)
     }
 
     /// Every record in the store.
@@ -134,6 +135,10 @@ impl Jot {
                 }
                 Effect::Remove(Key::VersionWarning(pid)) => {
                     self.store.remove::<VersionWarning>(pid)?;
+                }
+                Effect::RemoveWaitingIfPointsAt { pid, brief } => {
+                    self.store
+                        .remove_if::<Waiting>(pid, |waiting| waiting.points_at(brief))?;
                 }
             }
         }
@@ -170,4 +175,66 @@ pub fn run_hook(
 /// cannot be resolved.
 fn worktree_key(cwd: &Path) -> PathBuf {
     fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use jot_proto::{BriefId, Level};
+
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000;
+    const OTHER_PID: u32 = 4343;
+    const DROPPED_ID: &str = "old123";
+    const NEW_ID: &str = "new123";
+
+    fn id(id: &str) -> BriefId {
+        id.parse().unwrap()
+    }
+
+    fn brief(id_text: &str) -> Brief {
+        Brief {
+            id: id(id_text),
+            worktree: PathBuf::from("/work/a"),
+            pid: OTHER_PID,
+            session_id: "session-a".to_owned(),
+            level: Level::Mid,
+            created: NOW,
+            text: "text".to_owned(),
+        }
+    }
+
+    fn pointer_to(id_text: &str) -> Waiting {
+        Waiting {
+            id: id(id_text),
+            created: NOW,
+        }
+    }
+
+    /// Another process saves a new brief after `jot drop` read the store and
+    /// before it applied the plan: its new pointer survives the drop.
+    #[test]
+    fn drop_keeps_a_pointer_rewritten_between_plan_and_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+        store.write(&id(DROPPED_ID), &brief(DROPPED_ID)).unwrap();
+        store.write(&OTHER_PID, &pointer_to(DROPPED_ID)).unwrap();
+
+        let effects = command::discard(DROPPED_ID, &jot.records().unwrap(), NOW).unwrap();
+        store.write(&id(NEW_ID), &brief(NEW_ID)).unwrap();
+        store.write(&OTHER_PID, &pointer_to(NEW_ID)).unwrap();
+        jot.apply(&effects).unwrap();
+
+        let pointers = store.list::<Waiting>().unwrap();
+        let [pointer] = pointers.as_slice() else {
+            panic!("expected one pointer, got {pointers:?}");
+        };
+        assert_eq!(pointer.record, Ok(pointer_to(NEW_ID)));
+        let briefs = store.list::<Brief>().unwrap();
+        assert_eq!(
+            briefs.iter().map(|stored| &stored.id).collect::<Vec<_>>(),
+            [&id(NEW_ID)]
+        );
+    }
 }

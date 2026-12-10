@@ -223,16 +223,7 @@ impl Intent {
                 }
             }
             Self::Drop { .. } => match records.live_waiting(pid, now) {
-                Some(waiting) => Plan {
-                    output: Some(Output::block(format!(
-                        "jot: dropped brief {}; the next /clear is a normal clear.",
-                        waiting.id
-                    ))),
-                    effects: vec![
-                        Effect::Remove(Key::Waiting(pid)),
-                        Effect::Remove(Key::Brief(waiting.id.clone())),
-                    ],
-                },
+                Some(waiting) => drop_waiting(records, &waiting.id, pid, now),
                 None => blocked("jot: no brief is waiting; the next /clear is a normal clear."),
             },
             Self::Load { id, .. } => load(id, records, pid, now),
@@ -312,6 +303,31 @@ fn load(typed: &str, records: &Records, pid: u32, now: u64) -> Plan {
         None => blocked(&format!(
             "jot: no brief `{typed}`; it may have expired. `jot ls` lists this folder's briefs."
         )),
+    }
+}
+
+/// `/jot drop` with a live pointer to `id`: drop the brief, or, when it is
+/// already gone or unreadable, say so and remove only this process's
+/// pointer. A prune has removed any expired or corrupt brief record.
+fn drop_waiting(records: &Records, id: &BriefId, pid: u32, now: u64) -> Plan {
+    if records.live_brief(id, now).is_some() {
+        return Plan {
+            output: Some(Output::block(format!(
+                "jot: dropped brief {id}; the next /clear is a normal clear."
+            ))),
+            effects: records.drop_brief(id, now),
+        };
+    }
+    let why = match records.brief(id) {
+        Some(Err(_)) => "is unreadable, so it was removed",
+        Some(Ok(_)) => "has expired, so it was removed",
+        None => "is already gone",
+    };
+    Plan {
+        output: Some(Output::block(format!(
+            "jot: brief {id} {why}; the next /clear is a normal clear."
+        ))),
+        effects: vec![Effect::Remove(Key::Waiting(pid))],
     }
 }
 
@@ -545,6 +561,14 @@ mod tests {
                 record: Ok(turn),
             }],
             ..Records::default()
+        }
+    }
+
+    /// Removes `pid`'s pointer if it still points at `OLDER_BRIEF_ID`.
+    fn remove_if_points_at(pid: u32) -> Effect {
+        Effect::RemoveWaitingIfPointsAt {
+            pid,
+            brief: id(OLDER_BRIEF_ID),
         }
     }
 
@@ -903,7 +927,7 @@ mod tests {
         assert_eq!(
             plan.effects,
             [
-                Effect::Remove(Key::Waiting(PID)),
+                remove_if_points_at(PID),
                 Effect::Remove(Key::Brief(id(OLDER_BRIEF_ID))),
             ]
         );
@@ -913,6 +937,74 @@ mod tests {
                 "jot: dropped brief {OLDER_BRIEF_ID}; the next /clear is a normal clear."
             )))
         );
+    }
+
+    #[test]
+    fn drop_removes_every_pointer_to_the_brief_and_prunes_expired_ones() {
+        let expired_pid = OTHER_PID + 1;
+        let mut records = waiting_on(waiting(OLDER_BRIEF_ID), vec![brief(OLDER_BRIEF_ID, NOW)]);
+        records.waiting.extend([
+            Stored {
+                id: OTHER_PID,
+                record: Ok(waiting(OLDER_BRIEF_ID)),
+            },
+            Stored {
+                id: expired_pid,
+                record: Ok(Waiting {
+                    created: NOW - EXPIRY.as_secs(),
+                    ..waiting(OLDER_BRIEF_ID)
+                }),
+            },
+        ]);
+        let plan = Intent::from_event(Event::UserPromptExpansion(expansion("drop")))
+            .plan(&records, inputs());
+        assert_eq!(
+            plan.effects,
+            [
+                Effect::Remove(Key::Waiting(expired_pid)),
+                remove_if_points_at(PID),
+                remove_if_points_at(OTHER_PID),
+                Effect::Remove(Key::Brief(id(OLDER_BRIEF_ID))),
+            ],
+            "the prune removes the expired pointer once, the drop the live ones"
+        );
+    }
+
+    #[test]
+    fn drop_of_a_brief_gone_or_unreadable_says_which_and_removes_only_its_pointer() {
+        let drop = Intent::from_event(Event::UserPromptExpansion(expansion("drop")));
+        let brief_goes = Effect::Remove(Key::Brief(id(OLDER_BRIEF_ID)));
+        let pointer_goes = Effect::Remove(Key::Waiting(PID));
+        let cases = [
+            (
+                vec![stored_brief(brief(OLDER_BRIEF_ID, NOW - EXPIRY.as_secs()))],
+                vec![brief_goes.clone(), pointer_goes.clone()],
+                "has expired, so it was removed",
+            ),
+            (
+                vec![Stored {
+                    id: id(OLDER_BRIEF_ID),
+                    record: Err(CORRUPT.to_owned()),
+                }],
+                vec![brief_goes, pointer_goes.clone()],
+                "is unreadable, so it was removed",
+            ),
+            (Vec::new(), vec![pointer_goes], "is already gone"),
+        ];
+        for (briefs, effects, why) in cases {
+            let records = Records {
+                briefs,
+                ..waiting_on(waiting(OLDER_BRIEF_ID), Vec::new())
+            };
+            let plan = drop.plan(&records, inputs());
+            assert_eq!(plan.effects, effects, "{why}");
+            assert_eq!(
+                plan.output,
+                Some(Output::block(format!(
+                    "jot: brief {OLDER_BRIEF_ID} {why}; the next /clear is a normal clear."
+                ))),
+            );
+        }
     }
 
     #[test]

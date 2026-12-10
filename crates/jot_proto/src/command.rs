@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 
 use crate::brief::{Brief, BriefId, is_expired};
-use crate::record::{Effect, Key, Records};
+use crate::record::{Effect, Records};
 
 /// What `jot ls` returns: the briefs written in one folder, newest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,17 +82,17 @@ pub fn show(id: &str, records: &Records, now: u64) -> Result<Brief> {
 }
 
 /// `jot drop <id>`: delete the brief, expired, corrupt or not, if the store
-/// holds it.
+/// holds it, and every live waiting pointer to it, as `/jot drop` does.
 ///
 /// # Errors
 ///
 /// When `id` is not a brief id, or the store holds no brief `id`.
-pub fn discard(id: &str, records: &Records) -> Result<Effect> {
+pub fn discard(id: &str, records: &Records, now: u64) -> Result<Vec<Effect>> {
     let id: BriefId = id.parse()?;
     if records.brief(&id).is_none() {
         bail!(no_brief(&id));
     }
-    Ok(Effect::Remove(Key::Brief(id)))
+    Ok(records.drop_brief(&id, now))
 }
 
 fn no_brief(id: &BriefId) -> String {
@@ -104,10 +104,13 @@ mod tests {
     use super::*;
     use crate::brief::{EXPIRY, Waiting};
     use crate::level::Level;
-    use crate::record::Stored;
+    use crate::record::{Key, Stored};
 
     const NOW: u64 = 1_800_000_000;
     const PID: u32 = 4242;
+    const OTHER_PID: u32 = 4343;
+    const THIRD_PID: u32 = 4444;
+    const EXPIRED_PID: u32 = 4545;
     const WORKTREE: &str = "/work/a";
     const OTHER_WORKTREE: &str = "/work/b";
     const OLDER_ID: &str = "old123";
@@ -130,6 +133,14 @@ mod tests {
             level: Level::Mid,
             created,
             text: "text".to_owned(),
+        }
+    }
+
+    /// Removes `pid`'s pointer if it still points at `OLDER_ID`.
+    fn remove_if_points_at(pid: u32) -> Effect {
+        Effect::RemoveWaitingIfPointsAt {
+            pid,
+            brief: id(OLDER_ID),
         }
     }
 
@@ -168,7 +179,7 @@ mod tests {
             waiting: vec![
                 waiting_on(OLDER_ID, NOW),
                 Stored {
-                    id: PID + 1,
+                    id: OTHER_PID,
                     ..waiting_on(NEWER_ID, NOW - EXPIRY.as_secs())
                 },
             ],
@@ -181,7 +192,7 @@ mod tests {
             [
                 Effect::Remove(Key::Brief(id(CORRUPT_ID))),
                 Effect::Remove(Key::Brief(id(EXPIRED_ID))),
-                Effect::Remove(Key::Waiting(PID + 1)),
+                Effect::Remove(Key::Waiting(OTHER_PID)),
             ],
             "listing prunes"
         );
@@ -250,12 +261,55 @@ mod tests {
         };
         for held in [EXPIRED_ID, CORRUPT_ID] {
             assert_eq!(
-                discard(held, &records).unwrap(),
-                Effect::Remove(Key::Brief(id(held)))
+                discard(held, &records, NOW).unwrap(),
+                [Effect::Remove(Key::Brief(id(held)))]
             );
         }
-        let err = discard(OLDER_ID, &records).unwrap_err();
+        let err = discard(OLDER_ID, &records, NOW).unwrap_err();
         assert!(err.to_string().starts_with("no brief"), "{err}");
-        assert!(discard("../etc", &records).is_err());
+        assert!(discard("../etc", &records, NOW).is_err());
+    }
+
+    #[test]
+    fn discard_removes_every_live_waiting_pointer_to_the_brief() {
+        let records = Records {
+            briefs: vec![
+                stored(&brief(OLDER_ID, WORKTREE, NOW)),
+                stored(&brief(NEWER_ID, WORKTREE, NOW)),
+            ],
+            waiting: vec![
+                waiting_on(OLDER_ID, NOW),
+                Stored {
+                    id: OTHER_PID,
+                    ..waiting_on(OLDER_ID, NOW)
+                },
+                Stored {
+                    id: THIRD_PID,
+                    ..waiting_on(NEWER_ID, NOW)
+                },
+                Stored {
+                    id: EXPIRED_PID,
+                    ..waiting_on(OLDER_ID, NOW - EXPIRY.as_secs())
+                },
+            ],
+            ..Records::default()
+        };
+        let effects = discard(OLDER_ID, &records, NOW).unwrap();
+        assert_eq!(
+            effects,
+            [
+                remove_if_points_at(PID),
+                remove_if_points_at(OTHER_PID),
+                Effect::Remove(Key::Brief(id(OLDER_ID))),
+            ]
+        );
+        assert!(
+            !effects.contains(&remove_if_points_at(THIRD_PID)),
+            "a pointer to another brief stays"
+        );
+        assert!(
+            !effects.contains(&remove_if_points_at(EXPIRED_PID)),
+            "an expired pointer is already absent; a prune removes it"
+        );
     }
 }

@@ -227,6 +227,14 @@ pub struct Waiting {
     pub created: u64,
 }
 
+impl Waiting {
+    /// Whether this pointer points at brief `id`.
+    #[must_use]
+    pub fn points_at(&self, id: &BriefId) -> bool {
+        self.id == *id
+    }
+}
+
 /// Whether a record made at `created` has expired by `now`. A clock that
 /// stepped back reads as no time passed.
 pub(crate) fn is_expired(created: u64, now: u64) -> bool {
