@@ -16,8 +16,8 @@
 //! blocked and `reason` tells the user the outcome, so no model turn runs.
 //!
 //! An [`Event`] becomes an [`Intent`], and [`Intent::plan`] turns it, every
-//! [`Records`] in the store and the run's [`Inputs`] (pid, time, session,
-//! versions) into a [`Plan`]: the [`Effect`]s for the caller to apply and the
+//! [`Records`] in the store and the run's [`Inputs`] (pid, time, versions)
+//! into a [`Plan`]: the [`Effect`]s for the caller to apply and the
 //! [`Output`] to print. Every `/jot` command and every `/clear` prunes expired
 //! and corrupt records first, as the plan's first effects. Any event's plan
 //! ends with the warning that the binary and the plugin differ, once per
@@ -59,11 +59,22 @@ pub enum Intent {
         worktree: PathBuf,
     },
     /// `/jot drop`.
-    Drop,
-    /// `/jot load <id>`, the id as typed.
-    Load(String),
+    Drop {
+        /// The session the command ran in.
+        session_id: String,
+    },
+    /// `/jot load <id>`.
+    Load {
+        /// The id as typed.
+        id: String,
+        /// The session the command ran in.
+        session_id: String,
+    },
     /// `/jot load` with no id.
-    LoadWithoutId,
+    LoadWithoutId {
+        /// The session the command ran in.
+        session_id: String,
+    },
     /// A turn stopped: save it if it is the `/jot` turn.
     Finish {
         /// The prompt the turn answered.
@@ -74,10 +85,14 @@ pub enum Intent {
         message: Option<String>,
     },
     /// `/clear`: load the waiting brief into the fresh session.
-    LoadAfterClear,
+    LoadAfterClear {
+        /// The fresh session, when the event names it.
+        session_id: Option<String>,
+    },
 }
 
-/// What a hook run brings besides the event and the records.
+/// What a hook run brings besides the event and the records: what the
+/// event does not carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Inputs<'a> {
     /// The Claude Code process the hook runs for.
@@ -86,8 +101,6 @@ pub struct Inputs<'a> {
     pub now: u64,
     /// Nanoseconds into the current second: entropy for a new brief's id.
     pub nanos: u32,
-    /// The session the event belongs to, when it names one.
-    pub session_id: Option<&'a str>,
     /// The `jot` binary's own version.
     pub binary_version: &'a str,
     /// The version of the plugin running the hook, when its manifest could
@@ -116,7 +129,9 @@ impl Intent {
                 message: stop.last_assistant_message,
             },
             Event::SessionStart(start) if start.source == SessionSource::Clear => {
-                Self::LoadAfterClear
+                Self::LoadAfterClear {
+                    session_id: start.session_id,
+                }
             }
             Event::SessionStart(_) | Event::Other => Self::Ignore,
         }
@@ -126,17 +141,31 @@ impl Intent {
         if !COMMAND_NAMES.contains(&expansion.command_name.as_str()) {
             return Self::Ignore;
         }
+        let session_id = expansion.session_id;
         match Request::parse(&expansion.command_args) {
             Request::Write { level, note } => Self::Write {
                 level,
                 note,
                 prompt_id: expansion.prompt_id,
-                session_id: expansion.session_id,
+                session_id,
                 worktree: expansion.cwd,
             },
-            Request::Drop => Self::Drop,
-            Request::Load(id) => Self::Load(id),
-            Request::LoadWithoutId => Self::LoadWithoutId,
+            Request::Drop => Self::Drop { session_id },
+            Request::Load(id) => Self::Load { id, session_id },
+            Request::LoadWithoutId => Self::LoadWithoutId { session_id },
+        }
+    }
+
+    /// The session the event belongs to, when it names one.
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Ignore => None,
+            Self::Write { session_id, .. }
+            | Self::Drop { session_id }
+            | Self::Load { session_id, .. }
+            | Self::LoadWithoutId { session_id }
+            | Self::Finish { session_id, .. } => Some(session_id),
+            Self::LoadAfterClear { session_id } => session_id.as_deref(),
         }
     }
 
@@ -161,7 +190,7 @@ impl Intent {
             effects,
             output: plan.output,
         };
-        warn_once(plan, records, inputs)
+        warn_once(plan, records, self.session_id(), inputs)
     }
 
     /// The plan, past any prune: records a prune removes are read as absent.
@@ -203,7 +232,7 @@ impl Intent {
                     output: Some(output),
                 }
             }
-            Self::Drop => match records.live_waiting(pid, now) {
+            Self::Drop { .. } => match records.live_waiting(pid, now) {
                 Some(waiting) => Plan {
                     output: Some(Output::block(format!(
                         "jot: dropped brief {}; the next /clear is a normal clear.",
@@ -216,8 +245,8 @@ impl Intent {
                 },
                 None => blocked("jot: no brief is waiting; the next /clear is a normal clear."),
             },
-            Self::Load(id) => load(id, records, pid, now),
-            Self::LoadWithoutId => {
+            Self::Load { id, .. } => load(id, records, pid, now),
+            Self::LoadWithoutId { .. } => {
                 blocked("jot: say which brief, as in `/jot load <id>`; `jot ls` lists them.")
             }
             Self::Finish {
@@ -231,7 +260,7 @@ impl Intent {
                 message.as_deref(),
                 inputs,
             ),
-            Self::LoadAfterClear => load_after_clear(records, pid, now),
+            Self::LoadAfterClear { .. } => load_after_clear(records, pid, now),
         }
     }
 
@@ -244,10 +273,10 @@ impl Intent {
     /// `err` itself, unless the intent answers it with a reason.
     pub fn failure(&self, err: anyhow::Error) -> anyhow::Result<Option<Output>> {
         match self {
-            Self::Drop => Ok(Some(Output::block(format!(
+            Self::Drop { .. } => Ok(Some(Output::block(format!(
                 "jot: could not drop the brief: {err:#}"
             )))),
-            Self::Load(id) => Ok(Some(could_not_load(id, &err))),
+            Self::Load { id, .. } => Ok(Some(could_not_load(id, &err))),
             _ => Err(err),
         }
     }
@@ -488,7 +517,6 @@ mod tests {
             pid: PID,
             now: NOW,
             nanos: NANOS,
-            session_id: Some(SESSION),
             binary_version: VERSION,
             plugin_version: Some(VERSION),
         }
@@ -1000,13 +1028,19 @@ mod tests {
     #[test]
     fn store_failures_block_drop_and_load_and_fail_the_rest() {
         let failed = || anyhow::anyhow!("disk on fire");
-        let drop = Intent::Drop.failure(failed()).unwrap().unwrap();
+        let drop = Intent::Drop {
+            session_id: SESSION.to_owned(),
+        };
+        let drop = drop.failure(failed()).unwrap().unwrap();
         assert_eq!(drop.decision, Some(Decision::Block));
         assert_eq!(
             drop.reason.as_deref(),
             Some("jot: could not drop the brief: disk on fire")
         );
-        let load = Intent::Load(OLDER_BRIEF_ID.to_owned());
+        let load = Intent::Load {
+            id: OLDER_BRIEF_ID.to_owned(),
+            session_id: SESSION.to_owned(),
+        };
         let load = load.failure(failed()).unwrap().unwrap();
         assert_eq!(
             load.reason,
@@ -1038,7 +1072,9 @@ mod tests {
         };
         assert_eq!(
             Intent::from_event(Event::UserPromptExpansion(plain)),
-            Intent::Drop
+            Intent::Drop {
+                session_id: SESSION.to_owned()
+            }
         );
     }
 }

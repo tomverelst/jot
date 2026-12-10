@@ -74,8 +74,13 @@ fn mismatch(binary: &str, plugin: &str) -> Option<String> {
 /// `systemMessage`, with an effect, last, that records it was shown.
 /// Without a session id or a plugin version there is nothing to compare or
 /// to key on, and `plan` comes back as it was.
-pub(crate) fn warn_once(mut plan: Plan, records: &Records, inputs: Inputs<'_>) -> Plan {
-    let (Some(session_id), Some(plugin)) = (inputs.session_id, inputs.plugin_version) else {
+pub(crate) fn warn_once(
+    mut plan: Plan,
+    records: &Records,
+    session_id: Option<&str>,
+    inputs: Inputs<'_>,
+) -> Plan {
+    let (Some(session_id), Some(plugin)) = (session_id, inputs.plugin_version) else {
         return plan;
     };
     let binary = inputs.binary_version;
@@ -159,7 +164,6 @@ mod tests {
             pid: PID,
             now: NOW,
             nanos: 0,
-            session_id: Some(SESSION),
             binary_version: binary,
             plugin_version: plugin,
         }
@@ -283,12 +287,8 @@ mod tests {
             source: SessionSource::Clear,
         }));
         let records = warned(Ok(warning(SESSION, NEW, NOW)));
-        let cleared = Inputs {
-            session_id: Some(CLEARED_SESSION),
-            ..inputs(OLD, Some(NEW))
-        };
         assert_eq!(
-            clear.plan(&records, cleared),
+            clear.plan(&records, inputs(OLD, Some(NEW))),
             Plan {
                 effects: vec![Effect::WarnVersion {
                     pid: PID,
@@ -316,7 +316,9 @@ mod tests {
 
     #[test]
     fn the_warning_never_blocks() {
-        let drop = Intent::Drop;
+        let drop = Intent::Drop {
+            session_id: SESSION.to_owned(),
+        };
         let plan = drop.plan(&Records::default(), inputs(OLD, Some(NEW)));
         let output = plan.output.unwrap();
         assert_eq!(
@@ -332,17 +334,23 @@ mod tests {
     }
 
     #[test]
-    fn unknown_versions_or_session_leave_the_plan_alone() {
-        let no_session = Inputs {
+    fn an_unknown_plugin_version_or_session_leaves_the_plan_alone() {
+        assert_eq!(
+            stop().plan(&Records::default(), inputs(OLD, None)),
+            Plan::default()
+        );
+        let clear_without_session = Intent::from_event(Event::SessionStart(SessionStart {
             session_id: None,
-            ..inputs(OLD, Some(NEW))
-        };
-        for inputs in [inputs(OLD, None), no_session] {
-            assert_eq!(
-                stop().plan(&Records::default(), inputs),
-                Plan::default(),
-                "{inputs:?}"
-            );
-        }
+            source: SessionSource::Clear,
+        }));
+        assert_eq!(
+            clear_without_session.plan(&Records::default(), inputs(OLD, Some(NEW))),
+            Plan::default()
+        );
+        let ignored = Intent::from_event(Event::Other);
+        assert_eq!(
+            ignored.plan(&Records::default(), inputs(OLD, Some(NEW))),
+            Plan::default()
+        );
     }
 }

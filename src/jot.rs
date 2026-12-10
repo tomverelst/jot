@@ -57,14 +57,12 @@ impl Jot {
         if let Event::UserPromptExpansion(expansion) = &mut event {
             expansion.cwd = worktree_key(&expansion.cwd);
         }
-        let session_id = event.session_id().map(str::to_owned);
         let intent = Intent::from_event(event);
         let now = self.clock.now();
         let inputs = Inputs {
             pid,
             now: now.as_secs(),
             nanos: now.subsec_nanos(),
-            session_id: session_id.as_deref(),
             binary_version: VERSION,
             plugin_version: self.plugin_version.as_deref(),
         };

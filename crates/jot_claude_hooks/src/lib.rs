@@ -44,17 +44,6 @@ impl Event {
     pub fn parse(payload: &str) -> serde_json::Result<Self> {
         serde_json::from_str(payload)
     }
-
-    /// The session the event belongs to, when it names one.
-    #[must_use]
-    pub fn session_id(&self) -> Option<&str> {
-        match self {
-            Self::UserPromptExpansion(expansion) => Some(&expansion.session_id),
-            Self::Stop(stop) => Some(&stop.session_id),
-            Self::SessionStart(start) => start.session_id.as_deref(),
-            Self::Other => None,
-        }
-    }
 }
 
 /// `UserPromptExpansion` payload.
@@ -297,19 +286,6 @@ mod tests {
                 source: SessionSource::Other
             })
         );
-    }
-
-    #[test]
-    fn events_name_their_session() {
-        assert_eq!(
-            Event::parse(STOP).unwrap().session_id(),
-            Some(FIXTURE_SESSION)
-        );
-        assert_eq!(
-            Event::parse(SESSION_START_CLEAR).unwrap().session_id(),
-            Some(FIXTURE_CLEARED_SESSION)
-        );
-        assert_eq!(Event::Other.session_id(), None);
     }
 
     /// The plugin's own manifest, which Claude Code reads too.
