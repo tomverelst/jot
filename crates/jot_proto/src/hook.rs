@@ -565,8 +565,8 @@ mod tests {
     }
 
     /// Removes `pid`'s pointer if it still points at `OLDER_BRIEF_ID`.
-    fn unpoint(pid: u32) -> Effect {
-        Effect::Unpoint {
+    fn remove_if_points_at(pid: u32) -> Effect {
+        Effect::RemoveWaitingIfPointsAt {
             pid,
             brief: id(OLDER_BRIEF_ID),
         }
@@ -926,7 +926,10 @@ mod tests {
         let plan = drop.plan(&records, inputs());
         assert_eq!(
             plan.effects,
-            [unpoint(PID), Effect::Remove(Key::Brief(id(OLDER_BRIEF_ID))),]
+            [
+                remove_if_points_at(PID),
+                Effect::Remove(Key::Brief(id(OLDER_BRIEF_ID))),
+            ]
         );
         assert_eq!(
             plan.output,
@@ -959,8 +962,8 @@ mod tests {
             plan.effects,
             [
                 Effect::Remove(Key::Waiting(expired_pid)),
-                unpoint(PID),
-                unpoint(OTHER_PID),
+                remove_if_points_at(PID),
+                remove_if_points_at(OTHER_PID),
                 Effect::Remove(Key::Brief(id(OLDER_BRIEF_ID))),
             ],
             "the prune removes the expired pointer once, the drop the live ones"

@@ -137,8 +137,8 @@ mod tests {
     }
 
     /// Removes `pid`'s pointer if it still points at `OLDER_ID`.
-    fn unpoint(pid: u32) -> Effect {
-        Effect::Unpoint {
+    fn remove_if_points_at(pid: u32) -> Effect {
+        Effect::RemoveWaitingIfPointsAt {
             pid,
             brief: id(OLDER_ID),
         }
@@ -298,17 +298,17 @@ mod tests {
         assert_eq!(
             effects,
             [
-                unpoint(PID),
-                unpoint(OTHER_PID),
+                remove_if_points_at(PID),
+                remove_if_points_at(OTHER_PID),
                 Effect::Remove(Key::Brief(id(OLDER_ID))),
             ]
         );
         assert!(
-            !effects.contains(&unpoint(THIRD_PID)),
+            !effects.contains(&remove_if_points_at(THIRD_PID)),
             "a pointer to another brief stays"
         );
         assert!(
-            !effects.contains(&unpoint(EXPIRED_PID)),
+            !effects.contains(&remove_if_points_at(EXPIRED_PID)),
             "an expired pointer is already absent; a prune removes it"
         );
     }

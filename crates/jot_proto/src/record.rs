@@ -37,8 +37,9 @@
 //! - Deleted by `/clear` (so a brief loads once), a prune, and the dropping of the brief it points at.
 //!   When `/jot drop` or `jot drop <id>` deletes a brief, they remove every live pointer to it, so no `/clear` looks for a brief that is gone.
 //!   When `/jot drop` finds its brief already gone or unreadable, it removes only its own pointer; any other pointer to that brief loads nothing and goes at its `/clear` or a prune.
-//!   A drop removes another process's pointer only if, re-read just before removal, it still points at the dropped brief ([`Effect::Unpoint`]).
-//!   With no lock, a pointer written between that re-read and the removal can still be lost; that process's next `/clear` is then a normal clear.
+//!   A drop removes another process's pointer only if, re-read just before removal, it still points at the dropped brief ([`Effect::RemoveWaitingIfPointsAt`]).
+//!   A pointer written after the drop read the store survives it: one that points elsewhere stays and loads its brief, and one that points at the dropped brief (another process's `/jot load` of it, say) stays too, so that process's next `/clear` finds no brief and is a normal clear.
+//!   With no lock, a pointer written in the instant between the re-read and the removal can still be lost; that process's next `/clear` is then a normal clear too.
 //!
 //! ## `warned/<pid>`
 //!
@@ -213,7 +214,7 @@ pub enum Effect {
     /// applied, it still points at `brief`: re-read just before removal, so
     /// a pointer another process wrote since the plan read the store stays.
     /// A missing or unreadable pointer is left alone.
-    Unpoint {
+    RemoveWaitingIfPointsAt {
         /// The Claude Code process.
         pid: u32,
         /// The dropped brief the pointer must still point at.
@@ -293,7 +294,7 @@ impl Records {
     /// `/clear` looks for a brief that is gone. `/jot drop` and
     /// `jot drop <id>` both drop a brief this way. An expired or corrupt
     /// pointer is already read as absent and is left to a prune. Each
-    /// pointer goes by [`Effect::Unpoint`], so one rewritten since these
+    /// pointer goes by [`Effect::RemoveWaitingIfPointsAt`], so one rewritten since these
     /// records were read stays.
     pub(crate) fn drop_brief(&self, id: &BriefId, now: u64) -> Vec<Effect> {
         let mut effects: Vec<Effect> = self
@@ -302,11 +303,12 @@ impl Records {
             .filter(|stored| {
                 live(Some(&stored.record), now).is_some_and(|waiting| waiting.id == *id)
             })
-            .map(|stored| Effect::Unpoint {
+            .map(|stored| Effect::RemoveWaitingIfPointsAt {
                 pid: stored.id,
                 brief: id.clone(),
             })
             .collect();
+        // The brief goes last: if applying fails partway, the brief survives and the drop can be run again.
         effects.push(Effect::Remove(Key::Brief(id.clone())));
         effects
     }

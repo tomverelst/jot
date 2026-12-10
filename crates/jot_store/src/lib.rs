@@ -108,18 +108,17 @@ impl Store {
 
     /// Delete the record with this id only if, read again now, it is
     /// readable and `still` holds for it. Returns whether it was removed. A
-    /// missing or unreadable record is left alone. There is no lock: a write
-    /// that lands between this read and the removal is still lost.
+    /// missing record, or one that cannot be read or parsed, is left alone
+    /// for a prune. There is no lock: a write that lands between this read
+    /// and the removal is still lost.
     ///
     /// # Errors
     ///
-    /// When the file exists but cannot be read or removed.
+    /// When the file was read and matches but cannot be removed.
     pub fn remove_if<R: Record>(&self, id: &R::Id, still: impl FnOnce(&R) -> bool) -> Result<bool> {
         let path = self.path::<R>(id);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Ok(false);
         };
         match serde_json::from_str::<R>(&text) {
             Ok(record) if still(&record) => self.remove::<R>(id),
@@ -338,7 +337,16 @@ mod tests {
         let corrupt = dir.path().join("waiting").join(format!("{OTHER_PID}.json"));
         fs::write(&corrupt, "{").unwrap();
         assert!(!store.remove_if(&OTHER_PID, |_: &Waiting| true).unwrap());
-        assert!(corrupt.exists(), "an unreadable pointer is left to a prune");
+        assert!(corrupt.exists(), "an unparsable pointer is left to a prune");
+    }
+
+    #[test]
+    fn remove_if_leaves_a_record_it_cannot_read() {
+        let (dir, store) = store();
+        let unreadable = dir.path().join("waiting").join(format!("{PID}.json"));
+        fs::create_dir_all(&unreadable).unwrap();
+        assert!(!store.remove_if(&PID, |_: &Waiting| true).unwrap());
+        assert!(unreadable.exists());
     }
 
     #[test]

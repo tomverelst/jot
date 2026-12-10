@@ -136,7 +136,7 @@ impl Jot {
                 Effect::Remove(Key::VersionWarning(pid)) => {
                     self.store.remove::<VersionWarning>(pid)?;
                 }
-                Effect::Unpoint { pid, brief } => {
+                Effect::RemoveWaitingIfPointsAt { pid, brief } => {
                     self.store
                         .remove_if::<Waiting>(pid, |waiting| waiting.points_at(brief))?;
                 }
