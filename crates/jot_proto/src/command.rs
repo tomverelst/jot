@@ -136,6 +136,14 @@ mod tests {
         }
     }
 
+    /// Removes `pid`'s pointer if it still points at `OLDER_ID`.
+    fn unpoint(pid: u32) -> Effect {
+        Effect::Unpoint {
+            pid,
+            brief: id(OLDER_ID),
+        }
+    }
+
     fn stored(brief: &Brief) -> Stored<Brief> {
         Stored {
             id: brief.id.clone(),
@@ -290,17 +298,17 @@ mod tests {
         assert_eq!(
             effects,
             [
-                Effect::Remove(Key::Waiting(PID)),
-                Effect::Remove(Key::Waiting(OTHER_PID)),
+                unpoint(PID),
+                unpoint(OTHER_PID),
                 Effect::Remove(Key::Brief(id(OLDER_ID))),
             ]
         );
         assert!(
-            !effects.contains(&Effect::Remove(Key::Waiting(THIRD_PID))),
+            !effects.contains(&unpoint(THIRD_PID)),
             "a pointer to another brief stays"
         );
         assert!(
-            !effects.contains(&Effect::Remove(Key::Waiting(EXPIRED_PID))),
+            !effects.contains(&unpoint(EXPIRED_PID)),
             "an expired pointer is already absent; a prune removes it"
         );
     }

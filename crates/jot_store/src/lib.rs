@@ -106,6 +106,27 @@ impl Store {
         }
     }
 
+    /// Delete the record with this id only if, read again now, it is
+    /// readable and `still` holds for it. Returns whether it was removed. A
+    /// missing or unreadable record is left alone. There is no lock: a write
+    /// that lands between this read and the removal is still lost.
+    ///
+    /// # Errors
+    ///
+    /// When the file exists but cannot be read or removed.
+    pub fn remove_if<R: Record>(&self, id: &R::Id, still: impl FnOnce(&R) -> bool) -> Result<bool> {
+        let path = self.path::<R>(id);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+        };
+        match serde_json::from_str::<R>(&text) {
+            Ok(record) if still(&record) => self.remove::<R>(id),
+            Ok(_) | Err(_) => Ok(false),
+        }
+    }
+
     fn dir<R: Record>(&self) -> PathBuf {
         self.root.join(match R::KIND {
             Kind::Brief => "briefs",
@@ -195,6 +216,12 @@ mod tests {
             id: id(BRIEF_ID),
             created: NOW,
         }
+    }
+
+    /// Whether a pointer points at `brief`.
+    fn points_at(brief: &str) -> impl Fn(&Waiting) -> bool {
+        let brief = id(brief);
+        move |waiting| waiting.points_at(&brief)
     }
 
     /// The records of one kind, ordered by id.
@@ -290,6 +317,28 @@ mod tests {
         assert!(store.remove::<Waiting>(&PID).unwrap());
         assert_eq!(listed::<Waiting>(&store), []);
         assert!(!store.remove::<Waiting>(&PID).unwrap());
+    }
+
+    #[test]
+    fn remove_if_removes_only_a_record_that_still_matches() {
+        let (dir, store) = store();
+        store.write(&PID, &waiting()).unwrap();
+        assert!(!store.remove_if(&PID, points_at(OTHER_BRIEF_ID)).unwrap());
+        assert_eq!(
+            listed::<Waiting>(&store).len(),
+            1,
+            "a changed pointer stays"
+        );
+        assert!(store.remove_if(&PID, points_at(BRIEF_ID)).unwrap());
+        assert_eq!(listed::<Waiting>(&store), []);
+        assert!(
+            !store.remove_if(&PID, points_at(BRIEF_ID)).unwrap(),
+            "a missing pointer is no error"
+        );
+        let corrupt = dir.path().join("waiting").join(format!("{OTHER_PID}.json"));
+        fs::write(&corrupt, "{").unwrap();
+        assert!(!store.remove_if(&OTHER_PID, |_: &Waiting| true).unwrap());
+        assert!(corrupt.exists(), "an unreadable pointer is left to a prune");
     }
 
     #[test]
