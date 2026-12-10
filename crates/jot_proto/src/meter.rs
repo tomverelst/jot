@@ -148,25 +148,39 @@ mod tests {
         }
     }
 
+    /// Cells in a bar, as `jot meter` draws it.
+    const CELLS: u64 = 10;
+
+    /// 62% of the default window: 6.2 cells.
+    const SIXTY_TWO_PERCENT: u64 = DEFAULT_CONTEXT_WINDOW * 62 / 100;
+
+    /// 65.5% of the default window: 6.55 cells, which round up.
+    const SIX_AND_A_HALF_CELLS: u64 = DEFAULT_CONTEXT_WINDOW * 655 / 1000;
+
+    /// Half again as large as the default window.
+    const ONE_AND_A_HALF_WINDOWS: u64 = DEFAULT_CONTEXT_WINDOW * 3 / 2;
+
     #[test]
     fn percent_and_bar_round_to_the_nearest() {
-        let window = 200_000;
-        let at = |tokens| ContextUse { tokens, window };
+        let at = |tokens| ContextUse {
+            tokens,
+            window: DEFAULT_CONTEXT_WINDOW,
+        };
         assert_eq!(at(0).percent(), 0);
-        assert_eq!(at(124_000).percent(), 62);
-        assert_eq!(at(124_000).filled(10), 6);
-        assert_eq!(at(131_000).filled(10), 7, "6.55 cells round up");
-        assert_eq!(at(window).percent(), 100);
+        assert_eq!(at(SIXTY_TWO_PERCENT).percent(), 62);
+        assert_eq!(at(SIXTY_TWO_PERCENT).filled(CELLS), 6);
+        assert_eq!(at(SIX_AND_A_HALF_CELLS).filled(CELLS), 7);
+        assert_eq!(at(DEFAULT_CONTEXT_WINDOW).percent(), 100);
     }
 
     #[test]
     fn an_overflowing_context_fills_the_bar_and_passes_100_percent() {
         let over = ContextUse {
-            tokens: 300_000,
+            tokens: ONE_AND_A_HALF_WINDOWS,
             window: DEFAULT_CONTEXT_WINDOW,
         };
         assert_eq!(over.percent(), 150);
-        assert_eq!(over.filled(10), 10);
+        assert_eq!(over.filled(CELLS), CELLS);
         let absurd = ContextUse {
             tokens: u64::MAX,
             window: 1,

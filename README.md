@@ -84,7 +84,7 @@ From a shell:
 ██████░░░░ 62% 124k/200k
 ```
 
-The bar is green, yellow from 50% and red from 80%, where compaction is near.
+The bar is green, yellow from 50% and red from 80%, where compaction is near; set `NO_COLOR` to leave colour out.
 Before the first response it shows `░░░░░░░░░░ --`.
 To show it, set it as the status line in `~/.claude/settings.json`:
 
@@ -95,6 +95,12 @@ To show it, set it as the status line in `~/.claude/settings.json`:
 ```
 
 It reads the token counts Claude Code passes the status line, and the session's transcript when those are missing, as right after `/compact`.
+
+## Accessibility
+
+`jot meter` honours [`NO_COLOR`](https://no-color.org): when it is set and not empty, the line has no colour codes.
+Nothing depends on colour alone: the bar and the percentage say how full the context is, and from 80% the line ends in the words `nearly full`, as in `████████░░ 80% 160k/200k nearly full`.
+The warning is words rather than a sign such as `!`, because screen readers skip most punctuation by default.
 
 ## Where briefs live
 

@@ -6,7 +6,7 @@
 
 mod cli;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -55,6 +55,10 @@ const PLUGIN_ROOT_ENV: &str = "CLAUDE_PLUGIN_ROOT";
 
 /// The manifest of the plugin running this hook: one place, so one candidate.
 const PLUGIN_MANIFEST_CANDIDATE: Candidate = Candidate::joined(PLUGIN_ROOT_ENV, PLUGIN_MANIFEST);
+
+/// Environment variable that, set and non-empty, turns colour off
+/// (<https://no-color.org>).
+const NO_COLOR_ENV: &str = "NO_COLOR";
 
 /// The process environment.
 struct ProcessEnv;
@@ -130,7 +134,10 @@ fn main() -> Result<()> {
             writeln!(out, "Dropped brief {id}.")?;
         }
         Command::Meter => match jot::read_context_use(io::stdin().lock()) {
-            Ok(context) => cli::write_meter(&mut out, context.as_ref())?,
+            Ok(context) => {
+                let colours = meter_colours(std::env::var_os(NO_COLOR_ENV).as_deref());
+                cli::write_meter(&mut out, context.as_ref(), colours)?;
+            }
             // An empty status line, with the reason in `claude --debug`: a
             // status line never shows an error.
             Err(err) => eprintln!("jot meter: {err:#}"),
@@ -155,6 +162,15 @@ fn plugin_version() -> Option<String> {
     let manifest = dirs::resolve(&ProcessEnv, &[PLUGIN_MANIFEST_CANDIDATE]).ok()?;
     let text = fs::read_to_string(manifest.path).ok()?;
     PluginManifest::parse(&text).ok()?.version
+}
+
+/// Whether `jot meter` colours its bar, given `$NO_COLOR`: plain when it is
+/// set and not empty.
+fn meter_colours(no_color: Option<&OsStr>) -> cli::Colours {
+    match no_color {
+        Some(value) if !value.is_empty() => cli::Colours::Plain,
+        _ => cli::Colours::Ansi,
+    }
 }
 
 /// The Claude Code process this hook runs for: `$CLAUDE_PID`, which Claude
@@ -232,6 +248,13 @@ mod tests {
             "the brief store has no place: none of `$JOT_DIR`, `$CLAUDE_CONFIG_DIR/jot`, \
              `$HOME/.claude/jot` is set"
         );
+    }
+
+    #[test]
+    fn no_color_set_and_not_empty_turns_colour_off() {
+        assert_eq!(meter_colours(None), cli::Colours::Ansi);
+        assert_eq!(meter_colours(Some(OsStr::new(""))), cli::Colours::Ansi);
+        assert_eq!(meter_colours(Some(OsStr::new("1"))), cli::Colours::Plain);
     }
 
     #[test]

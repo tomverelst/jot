@@ -65,41 +65,86 @@ fn read_tail(path: &Path, limit: u64) -> Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use tempfile::TempDir;
+
     use super::*;
 
-    const LINES: &str = "first line\nsecond\nthird\n";
+    const FIRST: &str = "first line\n";
+    const SECOND: &str = "second\n";
+    const THIRD: &str = "third\n";
 
-    fn tail_of(text: &str, limit: u64) -> Option<String> {
+    /// A limit that ends inside [`THIRD`], before its newline.
+    const INSIDE_THIRD: u64 = 3;
+
+    /// Bytes that are not UTF-8.
+    const NOT_UTF8: &[u8] = &[0xff, 0xfe];
+
+    /// A temporary transcript holding `bytes`, and the folder that holds it.
+    fn transcript(bytes: &[u8]) -> (TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("transcript.jsonl");
-        std::fs::write(&path, text).unwrap();
-        read_tail(&path, limit).unwrap()
+        std::fs::write(&path, bytes).unwrap();
+        (dir, path)
+    }
+
+    fn len(text: &str) -> u64 {
+        u64::try_from(text.len()).unwrap()
     }
 
     #[test]
     fn a_tail_holds_whole_lines_only() {
-        let third = "third\n".len() as u64;
-        let second_and_third = "second\nthird\n".len() as u64;
-        assert_eq!(tail_of(LINES, third + 2).as_deref(), Some("third\n"));
-        assert_eq!(tail_of(LINES, third).as_deref(), Some("third\n"));
+        let lines = format!("{FIRST}{SECOND}{THIRD}");
+        let (_dir, path) = transcript(lines.as_bytes());
+        let tail = |limit| read_tail(&path, limit).unwrap();
         assert_eq!(
-            tail_of(LINES, second_and_third).as_deref(),
-            Some("second\nthird\n")
+            tail(len(THIRD) + 2).as_deref(),
+            Some(THIRD),
+            "a partial line is dropped"
         );
-        assert_eq!(tail_of(LINES, 3).as_deref(), Some(""));
+        assert_eq!(
+            tail(len(THIRD)).as_deref(),
+            Some(THIRD),
+            "a line starting at the limit is kept"
+        );
+        assert_eq!(
+            tail(len(SECOND) + len(THIRD)).as_deref(),
+            Some(format!("{SECOND}{THIRD}").as_str())
+        );
+        assert_eq!(tail(INSIDE_THIRD).as_deref(), Some(""));
+        assert_eq!(
+            tail(TRANSCRIPT_TAIL_BYTES),
+            Some(lines),
+            "a short file is read whole"
+        );
     }
 
     #[test]
-    fn a_file_shorter_than_the_limit_is_read_whole() {
+    fn an_empty_file_has_an_empty_tail() {
+        let (_dir, path) = transcript(b"");
         assert_eq!(
-            tail_of(LINES, TRANSCRIPT_TAIL_BYTES).as_deref(),
-            Some(LINES)
+            read_tail(&path, TRANSCRIPT_TAIL_BYTES).unwrap().as_deref(),
+            Some("")
         );
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_do_not_fail_the_read() {
+        let bytes = [FIRST.as_bytes(), NOT_UTF8, b"\n", THIRD.as_bytes()].concat();
+        let (_dir, path) = transcript(&bytes);
+        let tail = read_tail(&path, TRANSCRIPT_TAIL_BYTES).unwrap().unwrap();
+        assert!(tail.starts_with(FIRST), "{tail:?}");
+        let replaced = char::REPLACEMENT_CHARACTER
+            .to_string()
+            .repeat(NOT_UTF8.len());
+        assert!(tail.ends_with(&format!("{replaced}\n{THIRD}")), "{tail:?}");
     }
 
     #[test]
     fn a_missing_file_has_no_tail() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read_tail(&dir.path().join("none.jsonl"), 1).unwrap(), None);
+        let missing = dir.path().join("none.jsonl");
+        assert_eq!(read_tail(&missing, TRANSCRIPT_TAIL_BYTES).unwrap(), None);
     }
 }

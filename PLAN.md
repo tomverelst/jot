@@ -31,34 +31,34 @@ CLI:
 
 ```
 jot/
-├── Cargo.toml               # workspace, and the `jot` package
-├── src/                     # `jot`: the driver and the binary
-│   ├── main.rs              # composition root: store, clock and pid from the environment; one command; print
-│   ├── jot.rs               # `Jot`, the driver: read every record, plan, apply, return the output
+├── Cargo.toml                 # workspace, and the `jot` package
+├── src/                       # `jot`: the driver and the binary
+│   ├── main.rs                # composition root: store, clock and pid from the environment; one command; print
+│   ├── jot.rs                 # `Jot`, the driver: read every record, plan, apply, return the output
 │   ├── clock.rs
-│   ├── meter.rs             # `jot meter`: read the status line input, and the transcript when needed
-│   ├── cli.rs               # the `jot ls` table and the `jot meter` line
+│   ├── meter.rs               # `jot meter`: read the status line input, and the transcript when needed
+│   ├── cli.rs                 # the `jot ls` table and the `jot meter` line
 │   └── lib.rs
 ├── tests/
-│   ├── core_loop.rs         # the binary's stdin/stdout contract
-│   ├── jot.rs               # the loop through the driver, over a temporary store
-│   └── meter.rs             # `jot meter` through the binary
+│   ├── core_loop.rs           # the binary's stdin/stdout contract
+│   ├── jot.rs                 # the loop through the driver, over a temporary store
+│   └── meter.rs               # `jot meter` through the binary
 ├── crates/
-│   ├── jot_claude_hooks/    # Claude Code's hook payloads and replies, and status line input, as serde types; knows nothing of jot
-│   │   └── tests/fixtures/  # captured hook payloads and status line input (JSON)
+│   ├── jot_claude_hooks/      # Claude Code's hook payloads and replies, and status line input, as serde types; knows nothing of jot
+│   │   └── tests/fixtures/    # captured hook payloads, and status line input shaped as the docs show (JSON)
 │   ├── jot_claude_transcript/ # Claude Code's session transcripts (JSONL) as serde types; knows nothing of jot
-│   │   └── tests/fixtures/  # a redacted, hand-written transcript
-│   ├── jot_proto/           # sans-io: every decision, from event or command to a plan of effects
-│   └── jot_store/           # the file adapter: records under the store root, by kind and id
+│   │   └── tests/fixtures/    # a hand-written transcript in the current format
+│   ├── jot_proto/             # sans-io: every decision, from event or command to a plan of effects
+│   └── jot_store/             # the file adapter: records under the store root, by kind and id
 ├── .claude-plugin/
-│   └── marketplace.json     # points at ./plugin
+│   └── marketplace.json       # points at ./plugin
 ├── plugin/
 │   ├── .claude-plugin/
 │   │   └── plugin.json
 │   ├── skills/
 │   │   └── jot/SKILL.md
 │   └── hooks/
-│       └── hooks.json       # each event runs `jot hook`
+│       └── hooks.json         # each event runs `jot hook`
 ├── README.md
 ├── LICENSE
 ├── xtask/
@@ -121,6 +121,8 @@ One API response may span several `assistant` lines with the same `message.id`, 
 
 The line is a 10-cell bar, the percentage of the window and the tokens, e.g. `██████░░░░ 62% 124k/200k`.
 The bar is green, yellow from 50% (time to `/jot`) and red from 80% (compaction is near).
+With `NO_COLOR` set and not empty, the bar has no colour codes.
+From 80% the line also ends in ` nearly full`, so the warning does not rest on colour alone; words rather than `!`, which screen readers skip by default.
 When neither the input nor the transcript's tail gives a number, as in a fresh session or when a tool result larger than the tail follows the newest response, it prints `░░░░░░░░░░ --`.
 On an error `jot meter` prints nothing to stdout, the reason to stderr (`claude --debug` shows it) and exits 0, so the status line goes blank instead of showing a backtrace.
 

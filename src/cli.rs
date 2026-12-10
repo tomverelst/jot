@@ -38,8 +38,14 @@ const METER_CELLS: u64 = 10;
 /// for `/jot`.
 const METER_YELLOW_FROM: u64 = 50;
 
-/// From this percentage of the window on, the bar is red: compaction is near.
+/// From this percentage of the window on, the bar is red and the line ends
+/// in [`METER_NEARLY_FULL`]: compaction is near.
 const METER_RED_FROM: u64 = 80;
+
+/// The words that end the `jot meter` line from [`METER_RED_FROM`] on, with
+/// or without colour, so the warning does not rest on colour alone. Words,
+/// not a sign such as `!`: screen readers skip most punctuation by default.
+const METER_NEARLY_FULL: &str = " nearly full";
 
 const GREEN: &str = "\x1b[32m";
 const YELLOW: &str = "\x1b[33m";
@@ -50,26 +56,46 @@ const RESET: &str = "\x1b[0m";
 /// as in a fresh session: an empty bar, uncoloured.
 const METER_PLACEHOLDER: &str = "░░░░░░░░░░ --";
 
-/// `jot meter`: a coloured bar, the percentage of the window in use, and
-/// the tokens in use out of the window, on one line; or the placeholder
-/// when that is not known.
-pub fn write_meter(out: &mut impl Write, context: Option<&ContextUse>) -> io::Result<()> {
+/// Whether `jot meter` colours its bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Colours {
+    /// ANSI colour codes.
+    Ansi,
+    /// None, as `NO_COLOR` asks.
+    Plain,
+}
+
+/// `jot meter`: a bar, coloured by how full it is unless `colours` is
+/// [`Colours::Plain`], the percentage of the window in use, and the tokens
+/// in use out of the window, on one line; or the placeholder when that is
+/// not known.
+pub fn write_meter(
+    out: &mut impl Write,
+    context: Option<&ContextUse>,
+    colours: Colours,
+) -> io::Result<()> {
     let Some(context) = context else {
         return writeln!(out, "{METER_PLACEHOLDER}");
     };
     let percent = context.percent();
-    let colour = match percent {
-        _ if percent >= METER_RED_FROM => RED,
-        _ if percent >= METER_YELLOW_FROM => YELLOW,
-        _ => GREEN,
+    let (colour, reset) = match colours {
+        Colours::Plain => ("", ""),
+        Colours::Ansi if percent >= METER_RED_FROM => (RED, RESET),
+        Colours::Ansi if percent >= METER_YELLOW_FROM => (YELLOW, RESET),
+        Colours::Ansi => (GREEN, RESET),
     };
     let filled = context.filled(METER_CELLS);
     let bar: String = (0..METER_CELLS)
         .map(|cell| if cell < filled { '█' } else { '░' })
         .collect();
+    let warning = if percent >= METER_RED_FROM {
+        METER_NEARLY_FULL
+    } else {
+        ""
+    };
     writeln!(
         out,
-        "{colour}{bar}{RESET} {percent}% {used}/{window}",
+        "{colour}{bar}{reset} {percent}% {used}/{window}{warning}",
         used = tokens(context.tokens),
         window = tokens(context.window),
     )
@@ -156,53 +182,113 @@ mod tests {
         assert_eq!(render(&empty), format!("No briefs for {WORKTREE}.\n"));
     }
 
-    fn meter(tokens: u64, window: u64) -> String {
-        let mut out = Vec::new();
-        write_meter(&mut out, Some(&ContextUse { tokens, window })).unwrap();
-        String::from_utf8(out).unwrap()
-    }
+    /// Mid-session: 124k of the default window, 62%.
+    const MID_SESSION: ContextUse = ContextUse {
+        tokens: 124_000,
+        window: DEFAULT_CONTEXT_WINDOW,
+    };
+
+    /// A 1M-token window.
+    const ONE_MILLION_WINDOW: u64 = 1_000_000;
+
+    /// A context half again as large as the window assumed.
+    const OVERFLOWING_PERCENT: u64 = 150;
 
     #[test]
     fn meter_shows_bar_percent_and_tokens() {
+        let mut out = Vec::new();
+        write_meter(&mut out, Some(&MID_SESSION), Colours::Ansi).unwrap();
         assert_eq!(
-            meter(124_000, DEFAULT_CONTEXT_WINDOW),
+            String::from_utf8(out).unwrap(),
             format!("{YELLOW}██████░░░░{RESET} 62% 124k/200k\n")
         );
     }
 
     #[test]
+    fn meter_without_colours_has_no_escape_codes() {
+        let mut out = Vec::new();
+        write_meter(&mut out, Some(&MID_SESSION), Colours::Plain).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "██████░░░░ 62% 124k/200k\n"
+        );
+    }
+
+    #[test]
     fn meter_turns_yellow_then_red_as_the_window_fills() {
-        let colour_at = |percent: u64| {
-            let line = meter(
-                percent * DEFAULT_CONTEXT_WINDOW / 100,
-                DEFAULT_CONTEXT_WINDOW,
-            );
-            [GREEN, YELLOW, RED]
-                .into_iter()
-                .find(|colour| line.starts_with(colour))
-                .unwrap()
+        for (percent, colour) in [
+            (0, GREEN),
+            (METER_YELLOW_FROM - 1, GREEN),
+            (METER_YELLOW_FROM, YELLOW),
+            (METER_RED_FROM - 1, YELLOW),
+            (METER_RED_FROM, RED),
+            (OVERFLOWING_PERCENT, RED),
+        ] {
+            let context = ContextUse {
+                tokens: percent * DEFAULT_CONTEXT_WINDOW / 100,
+                window: DEFAULT_CONTEXT_WINDOW,
+            };
+            let mut out = Vec::new();
+            write_meter(&mut out, Some(&context), Colours::Ansi).unwrap();
+            let line = String::from_utf8(out).unwrap();
+            assert!(line.starts_with(colour), "{percent}%: {line:?}");
+        }
+    }
+
+    #[test]
+    fn meter_says_nearly_full_from_the_red_threshold_with_or_without_colour() {
+        let at = |percent: u64| ContextUse {
+            tokens: percent * DEFAULT_CONTEXT_WINDOW / 100,
+            window: DEFAULT_CONTEXT_WINDOW,
         };
-        assert_eq!(colour_at(0), GREEN);
-        assert_eq!(colour_at(METER_YELLOW_FROM - 1), GREEN);
-        assert_eq!(colour_at(METER_YELLOW_FROM), YELLOW);
-        assert_eq!(colour_at(METER_RED_FROM - 1), YELLOW);
-        assert_eq!(colour_at(METER_RED_FROM), RED);
-        assert_eq!(colour_at(150), RED);
+        for colours in [Colours::Ansi, Colours::Plain] {
+            for (percent, warned) in [
+                (METER_RED_FROM - 1, false),
+                (METER_RED_FROM, true),
+                (OVERFLOWING_PERCENT, true),
+            ] {
+                let mut out = Vec::new();
+                write_meter(&mut out, Some(&at(percent)), colours).unwrap();
+                let line = String::from_utf8(out).unwrap();
+                assert_eq!(
+                    line.ends_with(&format!("{METER_NEARLY_FULL}\n")),
+                    warned,
+                    "{colours:?} at {percent}%: {line:?}"
+                );
+            }
+        }
+        let mut out = Vec::new();
+        write_meter(&mut out, Some(&at(METER_RED_FROM)), Colours::Plain).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "████████░░ 80% 160k/200k nearly full\n"
+        );
     }
 
     #[test]
     fn meter_of_an_empty_context_in_a_large_window() {
+        let empty = ContextUse {
+            tokens: 0,
+            window: ONE_MILLION_WINDOW,
+        };
+        let mut out = Vec::new();
+        write_meter(&mut out, Some(&empty), Colours::Ansi).unwrap();
         assert_eq!(
-            meter(0, 1_000_000),
+            String::from_utf8(out).unwrap(),
             format!("{GREEN}░░░░░░░░░░{RESET} 0% 0/1M\n")
         );
     }
 
     #[test]
-    fn meter_without_a_reading_is_the_placeholder() {
-        let mut out = Vec::new();
-        write_meter(&mut out, None).unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "░░░░░░░░░░ --\n");
+    fn meter_without_a_reading_is_the_uncoloured_placeholder() {
+        for colours in [Colours::Ansi, Colours::Plain] {
+            let mut out = Vec::new();
+            write_meter(&mut out, None, colours).unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("{METER_PLACEHOLDER}\n")
+            );
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 /// The JSON a `statusLine` command gets on stdin, as far as `jot` reads it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -52,16 +52,24 @@ pub struct ContextWindow {
     pub current_usage: Option<CurrentUsage>,
 }
 
-/// `context_window.current_usage` in a [`StatusLineInput`].
+/// `context_window.current_usage` in a [`StatusLineInput`]. A count that is
+/// absent or `null` reads as 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
 pub struct CurrentUsage {
     /// Input tokens neither read from nor written to the cache.
+    #[serde(default, deserialize_with = "count")]
     pub input_tokens: u64,
     /// Input tokens written to the cache.
+    #[serde(default, deserialize_with = "count")]
     pub cache_creation_input_tokens: u64,
     /// Input tokens read from the cache.
+    #[serde(default, deserialize_with = "count")]
     pub cache_read_input_tokens: u64,
+}
+
+/// A token count, `null` reading as 0.
+fn count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    Ok(Option::<u64>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl CurrentUsage {
@@ -84,10 +92,18 @@ mod tests {
     const MID_SESSION: &str = include_str!("../tests/fixtures/status_line.json");
     /// The input tokens of the response in [`MID_SESSION`].
     const MID_SESSION_TOKENS: u64 = 8500 + 5000 + 110_500;
+    /// The window in [`MID_SESSION`].
+    const MID_SESSION_WINDOW: u64 = 200_000;
 
     /// A new session on a 1M-token model: no usage yet.
     const BEFORE_FIRST_RESPONSE: &str =
         include_str!("../tests/fixtures/status_line_before_first_response.json");
+    /// The window in [`BEFORE_FIRST_RESPONSE`].
+    const ONE_MILLION_WINDOW: u64 = 1_000_000;
+
+    /// The input tokens of the usage in
+    /// [`absent_or_null_counts_read_as_zero`].
+    const INPUT_ONLY_TOKENS: u64 = 7;
 
     const TRANSCRIPT: &str =
         "/home/user/.claude/projects/-work-a/00000000-0000-4000-8000-000000000001.jsonl";
@@ -96,7 +112,7 @@ mod tests {
     fn mid_session_gives_tokens_window_and_transcript() {
         let input = StatusLineInput::parse(MID_SESSION).unwrap();
         assert_eq!(input.context_tokens(), Some(MID_SESSION_TOKENS));
-        assert_eq!(input.context_window_size(), Some(200_000));
+        assert_eq!(input.context_window_size(), Some(MID_SESSION_WINDOW));
         assert_eq!(
             input.transcript_path.as_deref(),
             Some(Path::new(TRANSCRIPT))
@@ -107,7 +123,7 @@ mod tests {
     fn no_usage_yet_gives_the_window_only() {
         let input = StatusLineInput::parse(BEFORE_FIRST_RESPONSE).unwrap();
         assert_eq!(input.context_tokens(), None);
-        assert_eq!(input.context_window_size(), Some(1_000_000));
+        assert_eq!(input.context_window_size(), Some(ONE_MILLION_WINDOW));
     }
 
     #[test]
@@ -118,6 +134,18 @@ mod tests {
             StatusLineInput::parse(zeros).unwrap().context_tokens(),
             None
         );
+    }
+
+    #[test]
+    fn absent_or_null_counts_read_as_zero() {
+        for usage in [
+            r#"{"input_tokens":7}"#,
+            r#"{"input_tokens":7,"cache_creation_input_tokens":null,"cache_read_input_tokens":null}"#,
+        ] {
+            let input = format!(r#"{{"context_window":{{"current_usage":{usage}}}}}"#);
+            let parsed = StatusLineInput::parse(&input).unwrap();
+            assert_eq!(parsed.context_tokens(), Some(INPUT_ONLY_TOKENS), "{usage}");
+        }
     }
 
     #[test]
