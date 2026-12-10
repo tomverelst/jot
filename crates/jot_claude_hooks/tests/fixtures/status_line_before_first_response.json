@@ -1,0 +1,17 @@
+{
+  "cwd": "/work/a",
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "transcript_path": "/home/user/.claude/projects/-work-a/00000000-0000-4000-8000-000000000001.jsonl",
+  "model": { "id": "claude-opus-5-5", "display_name": "Opus" },
+  "workspace": { "current_dir": "/work/a", "project_dir": "/work/a", "added_dirs": [] },
+  "version": "2.1.90",
+  "context_window": {
+    "total_input_tokens": 0,
+    "total_output_tokens": 0,
+    "context_window_size": 1000000,
+    "used_percentage": null,
+    "remaining_percentage": null,
+    "current_usage": null
+  },
+  "exceeds_200k_tokens": false
+}

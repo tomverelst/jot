@@ -14,6 +14,7 @@ repository = "https://github.com/tomverelst/jot"
 # `[workspace.package] version` without these fails to resolve, loudly.
 [workspace.dependencies]
 jot_claude_hooks = { path = "crates/jot_claude_hooks", version = "0.1.0" }
+jot_claude_transcript = { path = "crates/jot_claude_transcript", version = "0.1.0" }
 jot_proto = { path = "crates/jot_proto", version = "0.1.0" }
 jot_store = { path = "crates/jot_store", version = "0.1.0" }
 anyhow = "1.0.100"
@@ -79,9 +80,9 @@ indexing_slicing = "deny"
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
 undocumented_unsafe_blocks = "deny"
-# `jot_proto` and `jot_claude_hooks` list file, environment, process, network,
-# clock and terminal access in their own `clippy.toml`; these make a use a
-# hard error. Crates without such a list are unaffected.
+# The pure crates (`jot_proto`, `jot_claude_hooks`, `jot_claude_transcript`)
+# list file, environment, process, network, clock and terminal access in their
+# own `clippy.toml`; these make a use a hard error. Crates without such a list are unaffected.
 disallowed_methods = "deny"
 disallowed_types = "deny"
 disallowed_macros = "deny"

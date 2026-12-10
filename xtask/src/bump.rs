@@ -176,7 +176,12 @@ mod tests {
     fn cargo_toml_bumps_the_package_and_every_path_dependency() {
         let bumped = bump_cargo_toml(CARGO_TOML, NEXT).unwrap();
         assert_eq!(crate_version(&bumped), Some(NEXT));
-        for dep in ["jot_claude_hooks", "jot_proto", "jot_store"] {
+        for dep in [
+            "jot_claude_hooks",
+            "jot_claude_transcript",
+            "jot_proto",
+            "jot_store",
+        ] {
             let expected = format!("{dep} = {{ path = \"crates/{dep}\", version = \"{NEXT}\" }}\n");
             assert!(bumped.contains(&expected), "{expected}");
         }

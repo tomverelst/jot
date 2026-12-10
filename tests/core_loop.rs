@@ -227,11 +227,11 @@ fn malformed_payload_never_fails_the_hook() {
 #[test]
 fn unimplemented_commands_fail_and_say_so() {
     let sandbox = Sandbox::new();
-    let output = sandbox.jot(&["meter"], "");
+    let output = sandbox.jot(&["install"], "");
     assert!(!output.status.success());
     assert!(
         String::from_utf8(output.stderr)
             .unwrap()
-            .contains("`jot meter` is not implemented yet")
+            .contains("`jot install` is not implemented yet")
     );
 }

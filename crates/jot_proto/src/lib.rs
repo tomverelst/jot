@@ -16,13 +16,16 @@
 //! `jot show` and `jot drop` commands in [`command`] take the records too.
 //! [`Inputs`] also carry the binary's and the plugin's versions: the plan
 //! warns once per session when they differ. [`dirs`] picks where files are from the
-//! environment the caller passes in.
+//! environment the caller passes in. [`meter`] measures the context window
+//! for `jot meter` from the status line's input and, when that says nothing,
+//! the transcript.
 
 mod brief;
 pub mod command;
 pub mod dirs;
 mod hook;
 mod level;
+pub mod meter;
 mod record;
 mod request;
 mod version;

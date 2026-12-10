@@ -2,7 +2,8 @@
 # in, and never touches files, the environment, processes, the network, the
 # clock or the terminal. Clippy reads the nearest clippy.toml only, so the root
 # file's settings are repeated here; keep the two in step (and the same list
-# in crates/jot_claude_hooks/clippy.toml).
+# in crates/jot_claude_hooks/clippy.toml and
+# crates/jot_claude_transcript/clippy.toml).
 
 # Tests may unwrap, expect, panic and index (see the root clippy.toml).
 allow-unwrap-in-tests = true

@@ -205,11 +205,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "jot_claude_transcript"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jot_proto"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "jot_claude_hooks",
+ "jot_claude_transcript",
  "serde",
  "serde_json",
 ]

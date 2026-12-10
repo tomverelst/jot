@@ -1,9 +1,11 @@
-//! Claude Code's hook payloads and replies as serde types.
+//! Claude Code's hook payloads and replies, and its status line input, as
+//! serde types.
 //!
 //! A command hook gets one JSON [`Event`] on stdin and may print one JSON
 //! [`Output`] on stdout. Only the events and fields a caller reads are typed;
 //! every other event parses as [`Event::Other`] and unknown fields are
-//! ignored.
+//! ignored. A `statusLine` command gets one JSON [`StatusLineInput`] on stdin
+//! and prints plain text.
 //!
 //! The crate is sans-io: it turns text into values and values into text, and
 //! leaves reading stdin and printing to the caller. It knows nothing about
@@ -13,6 +15,10 @@ use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+
+mod status_line;
+
+pub use crate::status_line::{ContextWindow, CurrentUsage, StatusLineInput};
 
 /// `hookEventName` of a reply to a [`Event::UserPromptExpansion`].
 pub const USER_PROMPT_EXPANSION: &str = "UserPromptExpansion";
