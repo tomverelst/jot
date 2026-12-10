@@ -82,10 +82,16 @@ pub fn msrv(root: &Path) -> Result<()> {
     ]))
 }
 
+/// cargo-deny reads yanked status only from cargo's local index cache, and the
+/// `cargo fetch` it runs leaves a cache that satisfies Cargo.lock untouched.
+/// In CI that cache is restored from an earlier run, so a crate yanked since
+/// then passes. A dry-run `cargo update` revalidates the index entry of every
+/// locked registry crate without writing Cargo.lock.
 pub fn deny(root: &Path) -> Result<()> {
     if !require_tool("cargo-deny", "cargo install --locked cargo-deny")? {
         return Ok(());
     }
+    cargo(root, &["update", "--dry-run", "--quiet"])?;
     cargo(
         root,
         &["deny", "check", "advisories", "bans", "licenses", "sources"],
