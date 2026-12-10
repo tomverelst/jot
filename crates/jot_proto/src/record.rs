@@ -1,8 +1,9 @@
 //! How the records sit in a store, and the changes a plan makes to them.
 //!
-//! A store holds three kinds of [`Record`]: briefs by [`BriefId`], and the
-//! waiting pointer and pending turn of each Claude Code process by its pid
-//! (`/clear` keeps the process but starts a new session id). The store only
+//! A store holds four kinds of [`Record`]: briefs by [`BriefId`], and the
+//! waiting pointer, pending turn and version warning of each Claude Code
+//! process by its pid (`/clear` keeps the process but starts a new session
+//! id). The store only
 //! reads, writes, lists and removes them; what has expired, what is corrupt
 //! and what goes is decided here.
 
@@ -13,6 +14,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::brief::{Brief, BriefId, Turn, Waiting, is_expired};
+use crate::version::VersionWarning;
 
 /// The kinds of record a store keeps apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +25,8 @@ pub enum Kind {
     Waiting,
     /// Pending [`Turn`]s.
     Pending,
+    /// [`VersionWarning`]s.
+    VersionWarning,
 }
 
 /// A record type a store keeps.
@@ -81,6 +85,20 @@ impl Record for Turn {
     }
 }
 
+/// Keyed by the pid of the Claude Code process the user was warned in.
+impl Record for VersionWarning {
+    const KIND: Kind = Kind::VersionWarning;
+    type Id = u32;
+
+    fn created(&self) -> u64 {
+        self.created
+    }
+
+    fn key(pid: u32) -> Key {
+        Key::VersionWarning(pid)
+    }
+}
+
 /// One record in a store, of any kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Key {
@@ -90,6 +108,8 @@ pub enum Key {
     Waiting(u32),
     /// The pending turn of this Claude Code process.
     Pending(u32),
+    /// The version warning last shown in this Claude Code process.
+    VersionWarning(u32),
 }
 
 /// A change to a store, applied in plan order.
@@ -110,6 +130,14 @@ pub enum Effect {
         pid: u32,
         /// The pointer.
         waiting: Waiting,
+    },
+    /// Note that Claude Code process `pid` was warned that the binary and
+    /// the plugin differ.
+    WarnVersion {
+        /// The Claude Code process.
+        pid: u32,
+        /// What it was warned about, and in which session.
+        warning: VersionWarning,
     },
     /// Delete a record; a missing one is no error.
     Remove(Key),
@@ -135,16 +163,19 @@ pub struct Records {
     pub waiting: Vec<Stored<Waiting>>,
     /// The pending turns, by Claude Code pid.
     pub pending: Vec<Stored<Turn>>,
+    /// The version warnings, by Claude Code pid.
+    pub warned: Vec<Stored<VersionWarning>>,
 }
 
 impl Records {
-    /// Removes every expired brief, waiting pointer and pending turn, and any
-    /// record that is corrupt. A brief another process is waiting on stays
-    /// until it expires itself.
+    /// Removes every expired brief, waiting pointer, pending turn and version
+    /// warning, and any record that is corrupt. A brief another process is
+    /// waiting on stays until it expires itself.
     pub(crate) fn prune(&self, now: u64) -> Vec<Effect> {
         let mut effects = expired(&self.briefs, now);
         effects.extend(expired(&self.waiting, now));
         effects.extend(expired(&self.pending, now));
+        effects.extend(expired(&self.warned, now));
         effects
     }
 
@@ -167,6 +198,12 @@ impl Records {
     /// prune removes every other.
     pub(crate) fn live_brief(&self, id: &BriefId, now: u64) -> Option<&Brief> {
         live(self.brief(id), now)
+    }
+
+    /// The version warning last shown in `pid` when it is readable and
+    /// unexpired.
+    pub(crate) fn live_warning(&self, pid: u32, now: u64) -> Option<&VersionWarning> {
+        live(find(&self.warned, &pid), now)
     }
 
     /// The waiting pointer of `pid` when it is readable and unexpired.
@@ -253,6 +290,18 @@ mod tests {
         }
     }
 
+    fn warned(pid: u32, created: u64) -> Stored<VersionWarning> {
+        Stored {
+            id: pid,
+            record: Ok(VersionWarning {
+                session_id: "session-a".to_owned(),
+                binary: "0.1.0".to_owned(),
+                plugin: "0.2.0".to_owned(),
+                created,
+            }),
+        }
+    }
+
     fn pending(pid: u32, created: u64) -> Stored<Turn> {
         Stored {
             id: pid,
@@ -288,6 +337,7 @@ mod tests {
                     record: Err(CORRUPT.to_owned()),
                 },
             ],
+            warned: vec![warned(PID, NOW), warned(OTHER_PID, fresh)],
         };
         assert_eq!(
             records.prune(NOW + 48 * HOUR),
@@ -297,6 +347,7 @@ mod tests {
                 Effect::Remove(Key::Waiting(PID)),
                 Effect::Remove(Key::Pending(OTHER_PID)),
                 Effect::Remove(Key::Pending(corrupt_pending_pid)),
+                Effect::Remove(Key::VersionWarning(PID)),
             ],
             "fresh records stay"
         );
@@ -312,8 +363,10 @@ mod tests {
         assert_eq!(Brief::KIND, Kind::Brief);
         assert_eq!(Waiting::KIND, Kind::Waiting);
         assert_eq!(Turn::KIND, Kind::Pending);
+        assert_eq!(VersionWarning::KIND, Kind::VersionWarning);
         assert_eq!(Brief::key(id(OLD_ID)), Key::Brief(id(OLD_ID)));
         assert_eq!(Waiting::key(PID), Key::Waiting(PID));
         assert_eq!(Turn::key(PID), Key::Pending(PID));
+        assert_eq!(VersionWarning::key(PID), Key::VersionWarning(PID));
     }
 }

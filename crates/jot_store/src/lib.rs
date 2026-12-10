@@ -4,6 +4,7 @@
 //! briefs/<id>.json    a brief
 //! waiting/<pid>.json  the brief the next `/clear` in Claude process <pid> loads
 //! pending/<pid>.json  a `/jot` turn in flight in Claude process <pid>
+//! warned/<pid>.json   the version warning last shown in Claude process <pid>
 //! ```
 //!
 //! This is the file adapter only. It lists, writes and removes the records
@@ -108,6 +109,7 @@ impl Store {
             Kind::Brief => "briefs",
             Kind::Waiting => "waiting",
             Kind::Pending => "pending",
+            Kind::VersionWarning => "warned",
         })
     }
 
@@ -144,7 +146,7 @@ fn write_json<R: Record>(path: &Path, record: &R) -> Result<()> {
 mod tests {
     use std::path::PathBuf;
 
-    use jot_proto::{Brief, BriefId, Level, Turn, Waiting};
+    use jot_proto::{Brief, BriefId, Level, Turn, VersionWarning, Waiting};
 
     use super::*;
 
@@ -242,10 +244,18 @@ mod tests {
         store.write(&saved.id, &saved).unwrap();
         store.write(&PID, &waiting()).unwrap();
         store.write(&PID, &turn()).unwrap();
+        let warning = VersionWarning {
+            session_id: "session-a".to_owned(),
+            binary: "0.1.0".to_owned(),
+            plugin: "0.2.0".to_owned(),
+            created: NOW,
+        };
+        store.write(&PID, &warning).unwrap();
         for file in [
             format!("briefs/{BRIEF_ID}.json"),
             format!("waiting/{PID}.json"),
             format!("pending/{PID}.json"),
+            format!("warned/{PID}.json"),
         ] {
             assert!(dir.path().join(&file).is_file(), "{file}");
         }

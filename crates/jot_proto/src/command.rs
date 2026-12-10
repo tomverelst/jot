@@ -173,6 +173,7 @@ mod tests {
                 },
             ],
             pending: Vec::new(),
+            warned: Vec::new(),
         };
         let (effects, listing) = list(Path::new(WORKTREE), &records, NOW + 20);
         assert_eq!(

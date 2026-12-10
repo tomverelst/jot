@@ -80,3 +80,18 @@ ci-job-parity:
 # Workflows pin actions by SHA, hold read-only permissions, pass zizmor.
 workflow-lint:
     cargo xtask workflow-lint
+
+# ── Releasing (not checks: `just ci` does not run these) ────────────────────
+
+# Set the release version in Cargo.toml, plugin.json and Cargo.lock at once.
+bump version:
+    cargo xtask bump {{version}}
+
+# Print the release version.
+version:
+    cargo xtask version
+
+# The release workflow's gate: a `v<version>` tag on a green commit on main.
+# Reads GITHUB_REF, GITHUB_SHA and GITHUB_REPOSITORY; `--report-only` for a dry run.
+release-gate *args:
+    cargo xtask release-gate {{args}}

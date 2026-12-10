@@ -9,23 +9,41 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use jot_claude_hooks::{Event, Output};
 use jot_proto::command::{self, Listing};
-use jot_proto::{Brief, Effect, Inputs, Intent, Key, Records, Turn, Waiting};
+use jot_proto::{Brief, Effect, Inputs, Intent, Key, Records, Turn, VersionWarning, Waiting};
 use jot_store::Store;
 
 use crate::clock::Clock;
+
+/// This binary's version, which the plugin's should equal.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Every operation `jot` offers, over one store and one clock.
 #[derive(Debug, Clone)]
 pub struct Jot {
     store: Store,
     clock: Clock,
+    plugin_version: Option<String>,
 }
 
 impl Jot {
     /// `jot` over `store`, telling time by `clock`.
     #[must_use]
     pub fn new(store: Store, clock: Clock) -> Self {
-        Self { store, clock }
+        Self {
+            store,
+            clock,
+            plugin_version: None,
+        }
+    }
+
+    /// The same `jot`, run by a plugin at `version`: a hook warns once per
+    /// session when it differs from this binary's.
+    #[must_use]
+    pub fn with_plugin_version(self, version: Option<String>) -> Self {
+        Self {
+            plugin_version: version,
+            ..self
+        }
     }
 
     /// Act on one hook event in Claude Code process `pid` and return the
@@ -45,6 +63,8 @@ impl Jot {
             pid,
             now: now.as_secs(),
             nanos: now.subsec_nanos(),
+            binary_version: VERSION,
+            plugin_version: self.plugin_version.as_deref(),
         };
         self.records()
             .and_then(|records| {
@@ -91,6 +111,7 @@ impl Jot {
             briefs: self.store.list()?,
             waiting: self.store.list()?,
             pending: self.store.list()?,
+            warned: self.store.list()?,
         })
     }
 
@@ -101,6 +122,7 @@ impl Jot {
                 Effect::BeginTurn { pid, turn } => self.store.write(pid, turn)?,
                 Effect::SaveBrief(brief) => self.store.write(&brief.id, brief)?,
                 Effect::SetWaiting { pid, waiting } => self.store.write(pid, waiting)?,
+                Effect::WarnVersion { pid, warning } => self.store.write(pid, warning)?,
                 Effect::Remove(Key::Brief(id)) => {
                     self.store.remove::<Brief>(id)?;
                 }
@@ -109,6 +131,9 @@ impl Jot {
                 }
                 Effect::Remove(Key::Pending(pid)) => {
                     self.store.remove::<Turn>(pid)?;
+                }
+                Effect::Remove(Key::VersionWarning(pid)) => {
+                    self.store.remove::<VersionWarning>(pid)?;
                 }
             }
         }

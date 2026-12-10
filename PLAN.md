@@ -45,7 +45,7 @@ jot/
 │   ├── jot_claude_hooks/    # Claude Code's hook payloads and replies as serde types; knows nothing of jot
 │   │   └── tests/fixtures/  # captured hook payloads (JSON)
 │   ├── jot_proto/           # sans-io: every decision, from event or command to a plan of effects
-│   └── jot_store/           # the file adapter: records under ~/.claude/jot, by kind and id
+│   └── jot_store/           # the file adapter: records under the store root, by kind and id
 ├── .claude-plugin/
 │   └── marketplace.json     # points at ./plugin
 ├── plugin/
@@ -79,8 +79,10 @@ The code is blocking `std`; there is no async runtime.
 
 ## Install
 
+Download a release archive (see README.md), or build it:
+
 ```sh
-cargo install --git https://github.com/tomverelst/jot jot
+cargo install --locked --git https://github.com/tomverelst/jot jot
 claude plugin marketplace add tomverelst/jot
 claude plugin install jot@jot
 jot install   # optional, for the meter
@@ -94,6 +96,7 @@ jot install   # optional, for the meter
 - [x] `jot hook` on `Stop`: save `last_assistant_message` as the brief
 - [x] `jot hook` on `SessionStart` (`source: clear`): inject the brief as `additionalContext`
 - [x] Store: `~/.claude/jot`, keyed by worktree and Claude pid, 48h expiry
+- [x] Store root: `$JOT_DIR`, else `$CLAUDE_CONFIG_DIR/jot`, else `$HOME/.claude/jot`; the order is wired in `src/main.rs` as `jot_proto::dirs` candidates
 - [x] `/jot drop` and `/jot load <id>` handled in the hook, no model turn
 - [x] CLI: `jot ls`, `jot show <id>`, `jot drop <id>`
 
@@ -108,4 +111,20 @@ jot install   # optional, for the meter
 
 - [ ] Cache timer in `jot meter`
 - [ ] Ask for a shorter brief when one comes back over the size limit
-- [ ] Prebuilt binaries via `cargo-dist`
+- [x] Prebuilt binaries: a hand-written, tag-driven release workflow (not `cargo-dist`), see below
+- [x] `jot hook` warns once per session when the binary and the plugin versions differ
+
+## Releases
+
+`just bump <version>` sets the version in `Cargo.toml`, `plugin.json` and `Cargo.lock`; `just plugin-check` fails when they drift.
+Pushing a `v<version>` tag on `main` runs `.github/workflows/release.yml`:
+
+1. `gate`: `just release-gate` stops unless the tag matches Cargo.toml and `plugin.json`, the commit is on `main`, and the latest `CI` check run on it succeeded.
+2. `deny`: cargo-deny again, for advisories published after CI.
+3. `build`: `jot` for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, on native runners with the pinned toolchain, as `jot-<target>.tar.gz` (no version in the name, so `releases/latest/download/` links stay put).
+4. `package`: `SHA256SUMS` over the archives.
+5. `attest`: build provenance attestations for the archives.
+6. `release`: the GitHub Release with the archives, `SHA256SUMS` and generated notes.
+
+A manual dispatch is a dry run: the gate only reports, and nothing is attested or published.
+Hand-written rather than `cargo-dist`: the gate, the second cargo-deny run, least privilege per job and the zizmor and pinning rules of `just workflow-lint` all fit a short workflow, where `cargo-dist` generates its own workflow and would need patching to keep them.

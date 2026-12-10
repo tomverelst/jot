@@ -4,11 +4,16 @@
 //! runs its recipes; each recipe calls one of these subcommands. Checks that
 //! need an optional tool (`cargo-deny`, `zizmor`, an MSRV toolchain) skip with
 //! an explanation locally and fail when `CI` is set.
+//!
+//! Besides the checks: `bump` and `version` keep the release version, and
+//! `release-gate` is the release workflow's first job.
 
+mod bump;
 mod cargo;
 mod ci_parity;
 mod crate_rules;
 mod plugin;
+mod release_gate;
 mod workflow_lint;
 
 use std::path::{Path, PathBuf};
@@ -47,6 +52,22 @@ enum Xtask {
     /// The crates keep the sans-io split: dependency direction and allowlist,
     /// the pure crates' disallow lists, package names.
     CrateRules,
+    /// Set the release version in Cargo.toml, plugin.json and Cargo.lock.
+    Bump {
+        /// The new version, as `1.2.3` (no `v`).
+        version: String,
+    },
+    /// Print the release version.
+    Version,
+    /// The release workflow's gate: a `v<version>` tag on a green commit on `main`.
+    ReleaseGate {
+        /// Print the verdicts and exit 0 whatever they are: the dry run.
+        #[arg(long)]
+        report_only: bool,
+        /// Read the commit's check runs from this saved `gh api` answer.
+        #[arg(long, value_name = "FILE")]
+        check_runs: Option<PathBuf>,
+    },
 }
 
 fn run(check: &Xtask, root: &Path) -> Result<()> {
@@ -67,6 +88,15 @@ fn run(check: &Xtask, root: &Path) -> Result<()> {
             report("workflow lint", workflow_lint::check(root))?;
             workflow_lint::zizmor(root)
         }
+        Xtask::Bump { version } => bump::bump(root, version),
+        Xtask::Version => {
+            println!("{}", bump::cargo_version(root)?);
+            Ok(())
+        }
+        Xtask::ReleaseGate {
+            report_only,
+            check_runs,
+        } => release_gate::check(root, *report_only, check_runs.as_deref()),
     }
 }
 

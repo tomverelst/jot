@@ -23,8 +23,8 @@ Before pushing, run `just ci`: it runs every check CI runs.
 - Clippy `pedantic` plus restriction lints, all denied (`[workspace.lints]` in Cargo.toml).
   No `unwrap`/`expect`/`panic`/indexing outside tests.
 - An exception is `#[expect(clippy::lint, reason = "...")]` at the site, never `#[allow]` and never a workspace-wide allow.
-- Errors: `anyhow` everywhere, since no caller branches on the error type.
-  The one typed error is `jot_proto::InvalidId`, because `BriefId` is a `FromStr` and a serde `try_from` type.
+- Errors: `anyhow` by default.
+  A typed error only where a caller matches on it or its message lists data: `jot_proto::InvalidId` (`BriefId` is a `FromStr` and a serde `try_from` type) and `jot_proto::dirs::NotFound` (lists the candidates it tried).
 - The toolchain is pinned in `rust-toolchain.toml`; bump it in its own commit.
 
 ## Docs
