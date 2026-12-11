@@ -13,11 +13,13 @@
 //! `jot_proto` defines, by their kind and id; what has expired, what a
 //! corrupt record means and which ids are valid are `jot_proto`'s calls.
 //! Every write goes to a temporary file first and is renamed into place, so
-//! a reader never sees half a record.
+//! a reader never sees half a record; [`replace_file`] does that for any
+//! file, such as Claude Code's settings for `jot install`.
 
 use std::ffi::OsStr;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -152,16 +154,99 @@ fn read_json<R: Record>(path: &Path) -> Result<Option<R>> {
         .with_context(|| format!("parsing {}", path.display()))
 }
 
-/// Write to a sibling temporary file, then rename it over `path`.
+/// Write `record` to `path`, creating its folder.
 fn write_json<R: Record>(path: &Path, record: &R) -> Result<()> {
     let dir = path
         .parent()
         .with_context(|| format!("{} has no parent directory", path.display()))?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let text = serde_json::to_string_pretty(record)?;
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+    replace_file(path, &serde_json::to_string_pretty(record)?)
+}
+
+/// Replace the file at `path` with `text` all at once: write a sibling
+/// temporary file, then rename it over `path`, so a reader sees the old text
+/// or the new, never half of it. The file keeps its permissions, and the
+/// temporary file has them from the moment it exists, so text in a private
+/// file is never readable by others. When `path` is a symlink, the file it
+/// points to is replaced and the link stays. The folder must exist. On an
+/// error the temporary file is removed. The new text is flushed to disk
+/// before the rename, and the folder after it, so a power loss never leaves
+/// an empty file.
+///
+/// # Errors
+///
+/// When `path` is a symlink that leads nowhere, or the file cannot be
+/// written or renamed.
+pub fn replace_file(path: &Path, text: &str) -> Result<()> {
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => fs::canonicalize(path)
+            .with_context(|| format!("following the symlink {}", path.display()))?,
+        _ => path.to_owned(),
+    };
+    let permissions = match fs::metadata(&target) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(err).with_context(|| format!("reading {}", target.display())),
+    };
+    let tmp = target.with_extension(format!("tmp-{}", std::process::id()));
+    let replaced = write_new(&tmp, text, permissions).and_then(|()| {
+        fs::rename(&tmp, &target).with_context(|| format!("writing {}", target.display()))
+    });
+    if replaced.is_err() {
+        // Best effort: the error that matters is the one being returned.
+        fs::remove_file(&tmp).ok();
+    }
+    replaced?;
+    sync_folder_of(&target);
+    Ok(())
+}
+
+/// Flush the folder holding `path` to disk, so the rename survives a power
+/// loss. Best effort: some platforms and file systems cannot open or sync a
+/// folder, and the new text itself is already on disk by then.
+fn sync_folder_of(path: &Path) {
+    if let Some(folder) = path.parent() {
+        fs::File::open(folder)
+            .and_then(|folder| folder.sync_all())
+            .ok();
+    }
+}
+
+/// Create `path`, which must not exist, with `permissions` as far as the
+/// umask allows, or the default ones, before any byte is written.
+fn create_with(path: &Path, permissions: Option<&fs::Permissions>) -> Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    if let Some(permissions) = permissions {
+        options.mode(permissions.mode());
+    }
+    options
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))
+}
+
+/// Create `path` afresh with `text`, with `permissions` from the start when
+/// given, else the default ones.
+fn write_new(path: &Path, text: &str, permissions: Option<fs::Permissions>) -> Result<()> {
+    // A leftover from an earlier run with the same pid.
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != ErrorKind::NotFound => {
+            return Err(err).with_context(|| format!("removing {}", path.display()));
+        }
+        _ => {}
+    }
+    let mut file = create_with(path, permissions.as_ref())?;
+    file.write_all(text.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
+    // The umask narrowed the mode `open` set; this puts back the original.
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)
+            .with_context(|| format!("setting the permissions of {}", path.display()))?;
+    }
+    // On disk before the rename, so a power loss leaves the old text or the
+    // new, never an empty file.
+    file.sync_all()
+        .with_context(|| format!("flushing {}", path.display()))
 }
 
 #[cfg(test)]
@@ -401,5 +486,81 @@ mod tests {
         assert_eq!(store.list::<Turn>().unwrap(), []);
         assert!(!store.remove::<Turn>(&PID).unwrap());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// Text a replaced file held.
+    const OLD_TEXT: &str = "old";
+    /// Text that replaces it.
+    const NEW_TEXT: &str = "new";
+    /// Read and write for the owner only.
+    const OWNER_ONLY: u32 = 0o600;
+    /// The permission bits of a mode.
+    const PERMISSION_BITS: u32 = 0o777;
+
+    #[test]
+    fn replace_file_creates_a_missing_file_and_leaves_no_temporary_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        replace_file(&path, NEW_TEXT).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), NEW_TEXT);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn replace_file_keeps_the_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, OLD_TEXT).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(OWNER_ONLY)).unwrap();
+        replace_file(&path, NEW_TEXT).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), NEW_TEXT);
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & PERMISSION_BITS, OWNER_ONLY);
+    }
+
+    #[test]
+    fn a_private_files_temporary_copy_is_private_before_it_holds_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("settings.tmp-1");
+        let owner_only = fs::Permissions::from_mode(OWNER_ONLY);
+        let _file = create_with(&tmp, Some(&owner_only)).unwrap();
+        let meta = fs::metadata(&tmp).unwrap();
+        assert_eq!(meta.len(), 0);
+        assert_eq!(meta.permissions().mode() & PERMISSION_BITS, OWNER_ONLY);
+    }
+
+    #[test]
+    fn replace_file_removes_its_temporary_file_when_the_rename_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        // A folder in the way: a file cannot be renamed over it.
+        let path = dir.path().join("settings.json");
+        fs::create_dir(&path).unwrap();
+        assert!(replace_file(&path, NEW_TEXT).is_err());
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [path.file_name().unwrap()]);
+    }
+
+    #[test]
+    fn replace_file_through_a_symlink_replaces_its_target_and_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles-settings.json");
+        let link = dir.path().join("settings.json");
+        fs::write(&target, OLD_TEXT).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        replace_file(&link, NEW_TEXT).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), NEW_TEXT);
+    }
+
+    #[test]
+    fn replace_file_refuses_a_symlink_that_leads_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("settings.json");
+        std::os::unix::fs::symlink(dir.path().join("gone.json"), &link).unwrap();
+        assert!(replace_file(&link, NEW_TEXT).is_err());
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
     }
 }

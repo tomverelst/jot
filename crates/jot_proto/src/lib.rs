@@ -19,12 +19,14 @@
 //! warns once per session when they differ. [`dirs`] picks where files are from the
 //! environment the caller passes in. [`meter`] measures the context window
 //! for `jot meter` from the status line's input and, when that says nothing,
-//! the transcript.
+//! the transcript. [`install`] sets or removes `jot meter` as the status
+//! line in Claude Code's settings, from the text the caller read.
 
 mod brief;
 pub mod command;
 pub mod dirs;
 mod hook;
+pub mod install;
 mod level;
 pub mod meter;
 mod record;

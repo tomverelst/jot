@@ -13,17 +13,21 @@
 //!   the [`Clock`]'s time to `jot_proto` and applies its plans; and the
 //!   binary, which builds a `Jot`, runs one command and prints the result;
 //!   [`ClaudeProcess`], the pid and start time a hook runs for; and
-//!   [`read_context_use`], which reads what `jot meter` shows.
+//!   [`read_context_use`], which reads what `jot meter` shows; and
+//!   [`install()`] and [`uninstall`], which set and remove it as the status
+//!   line in Claude Code's settings.
 //!
 //! Errors are `anyhow` throughout: no caller branches on what went wrong. The
 //! binary prints them, and a hook turns them into a message for the user.
 
 mod clock;
+mod install;
 mod jot;
 mod meter;
 mod process;
 
 pub use crate::clock::Clock;
+pub use crate::install::{install, uninstall};
 pub use crate::jot::{Jot, run_hook};
 pub use crate::meter::read_context_use;
 pub use crate::process::ClaudeProcess;

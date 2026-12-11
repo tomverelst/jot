@@ -13,6 +13,13 @@ allow = [
     "Apache-2.0",
     "Unicode-3.0",
 ]
+# foldhash is Zlib, a permissive licence, and comes with serde_json's
+# `preserve_order`, which `jot install` needs to keep the user's settings in
+# their order; serde_json's ordered map has no other hasher. Scoped to the
+# crate, so nothing else may bring Zlib in unnoticed.
+exceptions = [
+    { allow = ["Zlib"], crate = "foldhash" },
+]
 
 [bans]
 multiple-versions = "warn"

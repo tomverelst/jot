@@ -38,12 +38,14 @@ jot/
 │   ├── clock.rs
 │   ├── process.rs             # `ClaudeProcess`: the Claude pid and when it started (`/proc` on Linux, `proc_pidinfo` on macOS)
 │   ├── meter.rs               # `jot meter`: read the status line input, and the transcript when needed
+│   ├── install.rs             # `jot install` / `jot uninstall`: read and write Claude Code's settings
 │   ├── cli.rs                 # the `jot ls` table and the `jot meter` line
 │   └── lib.rs
 ├── tests/
 │   ├── core_loop.rs           # the binary's stdin/stdout contract
 │   ├── jot.rs                 # the loop through the driver, over a temporary store
-│   └── meter.rs               # `jot meter` through the binary
+│   ├── meter.rs               # `jot meter` through the binary
+│   └── install.rs             # `jot install` / `jot uninstall` through the binary
 ├── crates/
 │   ├── jot_claude_hooks/      # Claude Code's hook payloads and replies, and status line input, as serde types; knows nothing of jot
 │   │   └── tests/fixtures/    # captured hook payloads, and status line input shaped as the docs show (JSON)
@@ -107,7 +109,7 @@ jot install   # optional, for the meter
 ## v0.2: quality of life
 
 - [x] `jot meter`: context size and bar in the status line
-- [ ] `jot install`: add `jot meter` to `statusLine` (check first whether a plugin can set it)
+- [x] `jot install`: add `jot meter` to `statusLine` (a plugin cannot set it, see below)
 - [ ] Recall: text copy of the transcript plus a read-only permission, so the next session can grep it
 - [ ] Pick up a waiting brief on a fresh `claude` start in the same folder
 
@@ -127,6 +129,28 @@ With `NO_COLOR` set and not empty, the bar has no colour codes.
 From 80% the line also ends in ` nearly full`, so the warning does not rest on colour alone; words rather than `!`, which screen readers skip by default.
 When neither the input nor the transcript's tail gives a number, as in a fresh session or when a tool result larger than the tail follows the newest response, it prints `░░░░░░░░░░ --`.
 On an error `jot meter` prints nothing to stdout, the reason to stderr (`claude --debug` shows it) and exits 0, so the status line goes blank instead of showing a backtrace.
+
+### `jot install`
+
+A plugin cannot set the status line: `plugin.json` has no `statusLine` field and drops unknown keys, plugins are not a settings source, and a plugin's own `settings.json` applies only `agent` and `subagentStatusLine` (the agent panel's rows), both deprecated.
+So `jot install` writes `statusLine` into the user settings, `$CLAUDE_CONFIG_DIR/settings.json`, else `$HOME/.claude/settings.json`, wired in `src/main.rs` as `jot_proto::dirs` candidates; never project settings, which are shared.
+`jot_proto::install` decides from the file's text and `src/install.rs` reads and writes it through `jot_store::replace_file` (a temporary file created with the original's permissions and flushed to disk, then renamed over it, removed on an error; symlinks followed; the folder is flushed after the rename where the platform allows, and a failure there is ignored).
+A settings file without its owner's write bit is refused rather than replaced.
+The command is `jot meter` from `PATH`, the same contract as the hooks.
+A status line counts as jot's when it is a `command` one whose words are `jot meter`, `jot` by name or by a path ending in `/jot`; other fields such as `padding` are kept.
+
+| Settings | `jot install` | `jot uninstall` |
+|---|---|---|
+| No file, or an empty one | creates it with the meter | nothing |
+| No `statusLine` (or `null`) | adds it last | nothing |
+| `jot meter` already | nothing, no write | removes it |
+| Someone else's | refuses; `--force` replaces it in place and prints the old value | leaves it, exit 0 |
+| Not a JSON object | refuses, touches nothing | refuses, touches nothing |
+
+The folder is never created: a missing one more likely means a wrong `$CLAUDE_CONFIG_DIR`.
+There is no backup: only one key changes, a no-op writes nothing, and someone else's value is only dropped with `--force`, which prints it.
+`serde_json`'s `preserve_order` keeps the other keys in place; it unifies across the workspace, which is harmless, as every record and hook type is a struct and nothing compares serialised maps.
+Later idea: a plugin "mod" (`$.ui.status`, internal for now) could pin the meter without touching settings.
 
 ## Backlog
 

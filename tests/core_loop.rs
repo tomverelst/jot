@@ -66,6 +66,7 @@ impl Sandbox {
             .current_dir(&self.project)
             .env("JOT_DIR", &self.store)
             .env("HOME", &self.home)
+            .env_remove("CLAUDE_CONFIG_DIR")
             // A live process, so `jot` can read when it started: this test.
             .env("CLAUDE_PID", std::process::id().to_string())
             .env("CLAUDE_PLUGIN_ROOT", &self.plugin)
@@ -220,16 +221,4 @@ fn malformed_payload_never_fails_the_hook() {
     let message: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(str_at(&message, "/systemMessage").starts_with("jot: "));
     assert!(!Path::new(&sandbox.store).exists());
-}
-
-#[test]
-fn unimplemented_commands_fail_and_say_so() {
-    let sandbox = Sandbox::new();
-    let output = sandbox.jot(&["install"], "");
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("`jot install` is not implemented yet")
-    );
 }

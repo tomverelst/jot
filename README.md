@@ -75,6 +75,8 @@ From a shell:
 | `jot show <id>` | Print a brief |
 | `jot drop <id>` | Delete a brief |
 | `jot meter` | The status line: how full the context window is |
+| `jot install` | Set `jot meter` as the status line; `--force` replaces someone else's |
+| `jot uninstall` | Remove the `jot meter` status line |
 
 ## Status line
 
@@ -86,13 +88,24 @@ From a shell:
 
 The bar is green, yellow from 50% and red from 80%, where compaction is near; set `NO_COLOR` to leave colour out.
 Before the first response it shows `░░░░░░░░░░ --`.
-To show it, set it as the status line in `~/.claude/settings.json`:
+To show it, run:
 
-```json
-{
-  "statusLine": { "type": "command", "command": "jot meter" }
-}
+```sh
+jot install
 ```
+
+It sets `jot meter` as the status line in Claude Code's user settings, `$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`, and creates that file when there is none.
+A plugin cannot set the status line itself, so this is a separate step.
+The command is `jot meter` from your `PATH`, as the plugin's hooks run `jot hook`, so an upgraded or moved binary keeps working.
+Running it again changes nothing.
+When the status line already runs something else, `jot install` stops and says so; `jot install --force` replaces it and prints the old value, so you can put it back.
+`jot uninstall` removes the status line only when it is `jot meter`, and leaves anything else as it is.
+
+Both keep every other setting in its order, but write the file back with two-space indentation, as Claude Code does, so other whitespace and number spellings such as `1e3` come out normalised.
+An integer beyond 64 bits, or a decimal with more digits than a 64-bit float holds, is rounded.
+An empty file counts as no settings; a file that is not valid JSON, or that you made read-only, is left alone.
+Claude Code also writes this file, as when you change a setting with `/config`, and a change it makes while `jot install` runs is lost, so run it while no Claude Code session is changing settings.
+The new file replaces the old in one rename, keeping its permissions; a symlinked `settings.json` keeps its link and the file it points to is updated.
 
 It reads the token counts Claude Code passes the status line, and the session's transcript when those are missing, as right after `/compact`.
 After an automatic compaction it shows `--` until the next response.
