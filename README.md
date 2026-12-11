@@ -103,7 +103,7 @@ When the status line already runs something else, `jot install` stops and says s
 
 Both keep every other setting in its order, but write the file back with two-space indentation, as Claude Code does, so other whitespace and number spellings such as `1e3` come out normalised.
 An integer beyond 64 bits, or a decimal with more digits than a 64-bit float holds, is rounded.
-An empty file counts as no settings; a file that is not valid JSON is left alone.
+An empty file counts as no settings; a file that is not valid JSON, or that you made read-only, is left alone.
 Claude Code also writes this file, as when you change a setting with `/config`, and a change it makes while `jot install` runs is lost, so run it while no Claude Code session is changing settings.
 The new file replaces the old in one rename, keeping its permissions; a symlinked `settings.json` keeps its link and the file it points to is updated.
 

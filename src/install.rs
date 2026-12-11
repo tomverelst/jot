@@ -4,10 +4,14 @@
 
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use jot_proto::install::{self, SettingsPlan};
+
+/// The owner's write bit in a file's mode.
+const OWNER_WRITE: u32 = 0o200;
 
 /// `jot install`: set `jot meter` as the status line in the settings file at
 /// `settings`; with `force`, over someone else's. Returns what to print.
@@ -54,9 +58,26 @@ fn apply(settings: &Path, plan: SettingsPlan) -> Result<String> {
                 folder.display()
             );
         }
+        if is_read_only(settings)? {
+            bail!(
+                "{} is read-only; jot left it as it is. Make it writable to let jot change it",
+                settings.display()
+            );
+        }
         jot_store::replace_file(settings, &text)?;
     }
     Ok(plan.message)
+}
+
+/// Whether the file at `settings` exists and its owner may not write it: the
+/// user made it read-only, which `jot` respects. A symlink is judged by the
+/// file it points to.
+fn is_read_only(settings: &Path) -> Result<bool> {
+    match fs::metadata(settings) {
+        Ok(meta) => Ok(meta.permissions().mode() & OWNER_WRITE == 0),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("reading {}", settings.display())),
+    }
 }
 
 #[cfg(test)]
@@ -113,6 +134,33 @@ mod tests {
         fs::write(&settings, ODD_LAYOUT).unwrap();
         uninstall(&settings).unwrap();
         assert_eq!(fs::read_to_string(&settings).unwrap(), ODD_LAYOUT);
+    }
+
+    /// Read-only for everyone.
+    const READ_ONLY: u32 = 0o444;
+
+    fn install_without_force(settings: &Path) -> Result<String> {
+        install(settings, false)
+    }
+
+    #[test]
+    fn a_read_only_file_is_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings_in(&dir);
+        for (before, run) in [
+            (
+                ODD_LAYOUT,
+                install_without_force as fn(&Path) -> Result<String>,
+            ),
+            (METER_ODD_LAYOUT, uninstall),
+        ] {
+            fs::write(&settings, before).unwrap();
+            fs::set_permissions(&settings, fs::Permissions::from_mode(READ_ONLY)).unwrap();
+            let err = run(&settings).unwrap_err();
+            assert!(err.to_string().contains("is read-only"), "{err:#}");
+            assert_eq!(fs::read_to_string(&settings).unwrap(), before);
+            fs::remove_file(&settings).unwrap();
+        }
     }
 
     #[test]

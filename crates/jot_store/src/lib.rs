@@ -169,7 +169,9 @@ fn write_json<R: Record>(path: &Path, record: &R) -> Result<()> {
 /// temporary file has them from the moment it exists, so text in a private
 /// file is never readable by others. When `path` is a symlink, the file it
 /// points to is replaced and the link stays. The folder must exist. On an
-/// error the temporary file is removed.
+/// error the temporary file is removed. The new text is flushed to disk
+/// before the rename, and the folder after it, so a power loss never leaves
+/// an empty file.
 ///
 /// # Errors
 ///
@@ -194,7 +196,20 @@ pub fn replace_file(path: &Path, text: &str) -> Result<()> {
         // Best effort: the error that matters is the one being returned.
         fs::remove_file(&tmp).ok();
     }
-    replaced
+    replaced?;
+    sync_folder_of(&target);
+    Ok(())
+}
+
+/// Flush the folder holding `path` to disk, so the rename survives a power
+/// loss. Best effort: some platforms and file systems cannot open or sync a
+/// folder, and the new text itself is already on disk by then.
+fn sync_folder_of(path: &Path) {
+    if let Some(folder) = path.parent() {
+        fs::File::open(folder)
+            .and_then(|folder| folder.sync_all())
+            .ok();
+    }
 }
 
 /// Create `path`, which must not exist, with `permissions` as far as the
@@ -228,7 +243,10 @@ fn write_new(path: &Path, text: &str, permissions: Option<fs::Permissions>) -> R
         file.set_permissions(permissions)
             .with_context(|| format!("setting the permissions of {}", path.display()))?;
     }
-    Ok(())
+    // On disk before the rename, so a power loss leaves the old text or the
+    // new, never an empty file.
+    file.sync_all()
+        .with_context(|| format!("flushing {}", path.display()))
 }
 
 #[cfg(test)]
