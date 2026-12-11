@@ -8,7 +8,8 @@
 //! The settings are JSON. The rest of the file is kept, in its key order, and
 //! written back with two-space indentation and a trailing newline, as Claude
 //! Code writes it; whitespace and number spellings such as `1e3` come out
-//! normalised. A plan that changes nothing has no text to write, so running
+//! normalised; an integer beyond 64 bits, or a decimal with more digits than
+//! an `f64` holds, is rounded. An empty file counts as no settings. A plan that changes nothing has no text to write, so running
 //! either command twice writes once.
 
 use std::path::Path;
@@ -115,9 +116,10 @@ pub fn uninstall(path: &Path, settings: Option<&str>) -> Result<SettingsPlan> {
     })
 }
 
-/// The settings as an object: empty when there is no file.
+/// The settings as an object: empty when there is no file, or only
+/// whitespace in it.
 fn parse(path: &Path, settings: Option<&str>) -> Result<Map<String, Value>> {
-    let Some(text) = settings else {
+    let Some(text) = settings.filter(|text| !text.trim().is_empty()) else {
         return Ok(Map::new());
     };
     let shown = path.display();
@@ -241,6 +243,16 @@ mod tests {
     fn the_meter_goes_after_the_other_keys_in_their_order() {
         let plan = install(path(), Some(OTHER_KEYS), false).unwrap();
         assert_eq!(written(&plan), OTHER_KEYS_WITH_METER);
+    }
+
+    #[test]
+    fn an_empty_file_counts_as_none() {
+        for empty in ["", " \n\t\n"] {
+            let plan = install(path(), Some(empty), false).unwrap();
+            assert_eq!(written(&plan), ONLY_METER, "{empty:?}");
+            let plan = uninstall(path(), Some(empty)).unwrap();
+            assert_eq!(plan.settings, None, "{empty:?}");
+        }
     }
 
     #[test]

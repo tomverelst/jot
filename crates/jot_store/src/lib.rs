@@ -17,8 +17,9 @@
 //! file, such as Claude Code's settings for `jot install`.
 
 use std::ffi::OsStr;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -164,9 +165,11 @@ fn write_json<R: Record>(path: &Path, record: &R) -> Result<()> {
 
 /// Replace the file at `path` with `text` all at once: write a sibling
 /// temporary file, then rename it over `path`, so a reader sees the old text
-/// or the new, never half of it. The file keeps its permissions. When `path`
-/// is a symlink, the file it points to is replaced and the link stays. The
-/// folder must exist.
+/// or the new, never half of it. The file keeps its permissions, and the
+/// temporary file has them from the moment it exists, so text in a private
+/// file is never readable by others. When `path` is a symlink, the file it
+/// points to is replaced and the link stays. The folder must exist. On an
+/// error the temporary file is removed.
 ///
 /// # Errors
 ///
@@ -184,12 +187,48 @@ pub fn replace_file(path: &Path, text: &str) -> Result<()> {
         Err(err) => return Err(err).with_context(|| format!("reading {}", target.display())),
     };
     let tmp = target.with_extension(format!("tmp-{}", std::process::id()));
-    fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-    if let Some(permissions) = permissions {
-        fs::set_permissions(&tmp, permissions)
-            .with_context(|| format!("setting the permissions of {}", tmp.display()))?;
+    let replaced = write_new(&tmp, text, permissions).and_then(|()| {
+        fs::rename(&tmp, &target).with_context(|| format!("writing {}", target.display()))
+    });
+    if replaced.is_err() {
+        // Best effort: the error that matters is the one being returned.
+        fs::remove_file(&tmp).ok();
     }
-    fs::rename(&tmp, &target).with_context(|| format!("writing {}", target.display()))
+    replaced
+}
+
+/// Create `path`, which must not exist, with `permissions` as far as the
+/// umask allows, or the default ones, before any byte is written.
+fn create_with(path: &Path, permissions: Option<&fs::Permissions>) -> Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    if let Some(permissions) = permissions {
+        options.mode(permissions.mode());
+    }
+    options
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))
+}
+
+/// Create `path` afresh with `text`, with `permissions` from the start when
+/// given, else the default ones.
+fn write_new(path: &Path, text: &str, permissions: Option<fs::Permissions>) -> Result<()> {
+    // A leftover from an earlier run with the same pid.
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != ErrorKind::NotFound => {
+            return Err(err).with_context(|| format!("removing {}", path.display()));
+        }
+        _ => {}
+    }
+    let mut file = create_with(path, permissions.as_ref())?;
+    file.write_all(text.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
+    // The umask narrowed the mode `open` set; this puts back the original.
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)
+            .with_context(|| format!("setting the permissions of {}", path.display()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -451,8 +490,6 @@ mod tests {
 
     #[test]
     fn replace_file_keeps_the_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         fs::write(&path, OLD_TEXT).unwrap();
@@ -461,6 +498,31 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), NEW_TEXT);
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & PERMISSION_BITS, OWNER_ONLY);
+    }
+
+    #[test]
+    fn a_private_files_temporary_copy_is_private_before_it_holds_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("settings.tmp-1");
+        let owner_only = fs::Permissions::from_mode(OWNER_ONLY);
+        let _file = create_with(&tmp, Some(&owner_only)).unwrap();
+        let meta = fs::metadata(&tmp).unwrap();
+        assert_eq!(meta.len(), 0);
+        assert_eq!(meta.permissions().mode() & PERMISSION_BITS, OWNER_ONLY);
+    }
+
+    #[test]
+    fn replace_file_removes_its_temporary_file_when_the_rename_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        // A folder in the way: a file cannot be renamed over it.
+        let path = dir.path().join("settings.json");
+        fs::create_dir(&path).unwrap();
+        assert!(replace_file(&path, NEW_TEXT).is_err());
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [path.file_name().unwrap()]);
     }
 
     #[test]

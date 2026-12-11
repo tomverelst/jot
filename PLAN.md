@@ -134,13 +134,13 @@ On an error `jot meter` prints nothing to stdout, the reason to stderr (`claude 
 
 A plugin cannot set the status line: `plugin.json` has no `statusLine` field and drops unknown keys, plugins are not a settings source, and a plugin's own `settings.json` applies only `agent` and `subagentStatusLine` (the agent panel's rows), both deprecated.
 So `jot install` writes `statusLine` into the user settings, `$CLAUDE_CONFIG_DIR/settings.json`, else `$HOME/.claude/settings.json`, wired in `src/main.rs` as `jot_proto::dirs` candidates; never project settings, which are shared.
-`jot_proto::install` decides from the file's text and `src/install.rs` reads and writes it through `jot_store::replace_file` (temporary file and rename, permissions kept, symlinks followed).
+`jot_proto::install` decides from the file's text and `src/install.rs` reads and writes it through `jot_store::replace_file` (a temporary file created with the original's permissions, then renamed over it, and removed on an error; symlinks followed).
 The command is `jot meter` from `PATH`, the same contract as the hooks.
 A status line counts as jot's when it is a `command` one whose words are `jot meter`, `jot` by name or by a path ending in `/jot`; other fields such as `padding` are kept.
 
 | Settings | `jot install` | `jot uninstall` |
 |---|---|---|
-| No file | creates it with the meter | nothing |
+| No file, or an empty one | creates it with the meter | nothing |
 | No `statusLine` (or `null`) | adds it last | nothing |
 | `jot meter` already | nothing, no write | removes it |
 | Someone else's | refuses; `--force` replaces it in place and prints the old value | leaves it, exit 0 |
