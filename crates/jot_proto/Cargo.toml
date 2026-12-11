@@ -12,9 +12,8 @@ anyhow.workspace = true
 jot_claude_hooks.workspace = true
 jot_claude_transcript.workspace = true
 serde.workspace = true
+# `preserve_order`: `jot install` keeps the user's settings in their order.
+serde_json = { workspace = true, features = ["preserve_order"] }
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-serde_json.workspace = true

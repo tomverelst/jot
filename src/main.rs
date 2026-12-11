@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use jot::{ClaudeProcess, Clock, Jot};
 use jot_claude_hooks::{PLUGIN_MANIFEST, PluginManifest};
@@ -41,6 +41,26 @@ impl StoreRootCandidates {
     /// The first of [`Self::CANDIDATES`] `env` sets.
     fn resolve(env: &impl Env) -> Result<PathBuf> {
         let found = dirs::resolve(env, Self::CANDIDATES).context("the brief store has no place")?;
+        Ok(found.path)
+    }
+}
+
+/// Where Claude Code's user settings are: `jot install` writes the status
+/// line there. Project settings are left alone, as they are shared.
+struct SettingsCandidates;
+
+impl SettingsCandidates {
+    const CANDIDATES: &[Candidate] = &[
+        // Claude Code's configuration folder, when moved.
+        Candidate::joined(CLAUDE_CONFIG_DIR_ENV, "settings.json"),
+        // Claude Code's default configuration folder.
+        Candidate::joined("HOME", ".claude/settings.json"),
+    ];
+
+    /// The first of [`Self::CANDIDATES`] `env` sets.
+    fn resolve(env: &impl Env) -> Result<PathBuf> {
+        let found = dirs::resolve(env, Self::CANDIDATES)
+            .context("Claude Code's settings file has no place")?;
         Ok(found.path)
     }
 }
@@ -83,9 +103,15 @@ enum Command {
     Meter,
     /// Called by Claude Code hooks, not by hand. Reads the hook payload on stdin.
     Hook,
-    /// Add `jot meter` to `statusLine` in the Claude Code settings.
-    Install,
-    /// Remove `jot meter` from `statusLine` in the Claude Code settings.
+    /// Set `jot meter` as `statusLine` in the Claude Code user settings.
+    Install {
+        /// Replace a status line that runs something else; the old one is
+        /// printed, so it can be put back.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove `statusLine` from the Claude Code user settings when it is
+    /// `jot meter`.
     Uninstall,
     /// List the briefs waiting for this folder.
     Ls,
@@ -99,20 +125,6 @@ enum Command {
         /// The brief's id, as `jot ls` prints it.
         id: String,
     },
-}
-
-impl Command {
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Meter => "meter",
-            Self::Hook => "hook",
-            Self::Install => "install",
-            Self::Uninstall => "uninstall",
-            Self::Ls => "ls",
-            Self::Show { .. } => "show",
-            Self::Drop { .. } => "drop",
-        }
-    }
 }
 
 fn main() -> Result<()> {
@@ -147,8 +159,13 @@ fn main() -> Result<()> {
                 writeln!(io::stderr(), "jot meter: {err:#}").ok();
             }
         }
-        stub @ (Command::Install | Command::Uninstall) => {
-            bail!("`jot {}` is not implemented yet", stub.name())
+        Command::Install { force } => {
+            let settings = SettingsCandidates::resolve(&ProcessEnv)?;
+            writeln!(out, "{}", jot::install(&settings, force)?)?;
+        }
+        Command::Uninstall => {
+            let settings = SettingsCandidates::resolve(&ProcessEnv)?;
+            writeln!(out, "{}", jot::uninstall(&settings)?)?;
         }
     }
     Ok(())
@@ -255,11 +272,60 @@ mod tests {
         );
     }
 
+    fn settings_in(vars: &[(&'static str, &'static str)]) -> Result<PathBuf> {
+        SettingsCandidates::resolve(&MapEnv(vars.iter().copied().collect()))
+    }
+
+    #[test]
+    fn the_settings_are_in_claude_config_dir_first() {
+        let all = [(CLAUDE_CONFIG_DIR_ENV, CONFIG_DIR), ("HOME", HOME)];
+        assert_eq!(
+            settings_in(&all).unwrap(),
+            PathBuf::from("/claude-config/settings.json")
+        );
+    }
+
+    #[test]
+    fn the_settings_are_in_home_without_claude_config_dir() {
+        let vars = [
+            (CLAUDE_CONFIG_DIR_ENV, ""),
+            (ROOT_ENV, JOT_DIR),
+            ("HOME", HOME),
+        ];
+        assert_eq!(
+            settings_in(&vars).unwrap(),
+            PathBuf::from("/home/user/.claude/settings.json")
+        );
+    }
+
+    #[test]
+    fn the_settings_without_either_say_what_was_tried() {
+        let err = settings_in(&[("HOME", "")]).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "Claude Code's settings file has no place: none of \
+             `$CLAUDE_CONFIG_DIR/settings.json`, `$HOME/.claude/settings.json` is set"
+        );
+    }
+
     #[test]
     fn no_color_set_and_not_empty_turns_colour_off() {
         assert_eq!(meter_colours(None), cli::Colours::Ansi);
         assert_eq!(meter_colours(Some(OsStr::new(""))), cli::Colours::Ansi);
         assert_eq!(meter_colours(Some(OsStr::new("1"))), cli::Colours::Plain);
+    }
+
+    /// The subcommand's name, as typed.
+    fn name(command: &Command) -> &'static str {
+        match command {
+            Command::Meter => "meter",
+            Command::Hook => "hook",
+            Command::Install { .. } => "install",
+            Command::Uninstall => "uninstall",
+            Command::Ls => "ls",
+            Command::Show { .. } => "show",
+            Command::Drop { .. } => "drop",
+        }
     }
 
     #[test]
@@ -273,13 +339,14 @@ mod tests {
             &["jot", "meter"][..],
             &["jot", "hook"],
             &["jot", "install"],
+            &["jot", "install", "--force"],
             &["jot", "uninstall"],
             &["jot", "ls"],
             &["jot", "show", "abc"],
             &["jot", "drop", "abc"],
         ] {
             let cli = Cli::try_parse_from(args).unwrap();
-            assert_eq!(cli.command.name(), args[1]);
+            assert_eq!(name(&cli.command), args[1]);
         }
     }
 }
