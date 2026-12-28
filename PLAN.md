@@ -22,7 +22,7 @@ CLI:
 |---|---|
 | `jot meter` | Status line: context size and bar |
 | `jot hook` | Called by Claude Code hooks, not by hand |
-| `jot install` / `jot uninstall` | Add or remove `jot meter` in `statusLine` |
+| `jot install` / `jot uninstall` | Add or remove `jot meter` in `statusLine` and the permission rule for recalls |
 | `jot ls` | Briefs waiting for this folder |
 | `jot show <id>` | Print a brief |
 | `jot drop <id>` | Discard a brief and its recall |
@@ -92,7 +92,7 @@ Download a release archive (see README.md), or build it:
 cargo install --locked --git https://github.com/tomverelst/jot jot
 claude plugin marketplace add tomverelst/jot
 claude plugin install jot@jot
-jot install   # optional, for the meter
+jot install   # once: the meter, and reading recalls without a prompt
 ```
 
 ## v0.1: the core loop
@@ -111,7 +111,7 @@ jot install   # optional, for the meter
 
 - [x] `jot meter`: context size and bar in the status line
 - [x] `jot install`: add `jot meter` to `statusLine` (a plugin cannot set it, see below)
-- [ ] Recall: text copy of the transcript (done) plus a read-only permission (not yet), so the next session can grep it
+- [x] Recall: text copy of the transcript plus a read-only permission, so the next session can grep it
 - [ ] Pick up a waiting brief on a fresh `claude` start in the same folder
 
 ### `jot meter`
@@ -138,10 +138,16 @@ What it holds, when it is written and when it goes are in `crates/jot_proto/src/
 The transcript is read when the plan is applied, not on every `Stop`; a failure there costs only the recall, and the user is told.
 The `/clear` that loads the brief adds the recall's path to the context, ahead of the brief, because Claude Code shows only the start of a context over 10,000 characters.
 
+The permission is a rule, `Read(//<resolved store>/recall/**)`, that `jot install` adds to `permissions.allow` in the user settings.
+Without it a recall works, but every read prompts.
+Claude Code documents such a rule for `Read`, `Grep` and `Glob`; that it also covers shell commands that only read (`grep`, `rg`, `cat`, `head`, `sed -n`) was checked by running Claude Code 2.1.358 against a scripted stand-in for the API, which matters because on macOS and Linux it searches through `Bash`.
+The path must be written out in the command, not held in a shell variable, and the rule must hold the resolved path; the context added on `/clear` gives that path and says so.
+A `PermissionRequest` hook was built first and dropped: it cannot cover `Bash` without judging a shell command's text.
+
 ### `jot install`
 
 A plugin cannot set the status line: `plugin.json` has no `statusLine` field and drops unknown keys, plugins are not a settings source, and a plugin's own `settings.json` applies only `agent` and `subagentStatusLine` (the agent panel's rows), both deprecated.
-So `jot install` writes `statusLine` into the user settings, `$CLAUDE_CONFIG_DIR/settings.json`, else `$HOME/.claude/settings.json`, wired in `src/main.rs` as `jot_proto::dirs` candidates; never project settings, which are shared.
+So `jot install` writes `statusLine`, and the rule for recalls (see above), into the user settings, `$CLAUDE_CONFIG_DIR/settings.json`, else `$HOME/.claude/settings.json`, wired in `src/main.rs` as `jot_proto::dirs` candidates; never project settings, which are shared.
 `jot_proto::install` decides from the file's text and `src/install.rs` reads and writes it through `jot_store::replace_file` (a temporary file created with the original's permissions and flushed to disk, then renamed over it, removed on an error; symlinks followed; the folder is flushed after the rename where the platform allows, and a failure there is ignored).
 A settings file without its owner's write bit is refused rather than replaced.
 The command is `jot meter` from `PATH`, the same contract as the hooks.
@@ -155,7 +161,22 @@ A status line counts as jot's when it is a `command` one whose words are `jot me
 | Someone else's | refuses; `--force` replaces it in place and prints the old value | leaves it, exit 0 |
 | Not a JSON object | refuses, touches nothing | refuses, touches nothing |
 
-The folder is never created: a missing one more likely means a wrong `$CLAUDE_CONFIG_DIR`.
+The rule is independent of the status line, and one write covers both.
+When one of the two is refused the other is still done; the exit code is then 1, as the command did not do all it was asked, with what was done on stdout and what was not on stderr.
+`--force` concerns only the status line.
+
+| `permissions.allow` | `jot install` | `jot uninstall` |
+|---|---|---|
+| Absent, or without the rule | adds it last, creating the keys | nothing |
+| Has the rule | nothing, no write | removes it; an `allow` left empty stays, as nothing tells who made it |
+| Has a rule for another `recall` folder | leaves it, prints it | leaves it, prints it |
+| `permissions` not an object, or `allow` not an array | refuses, touches nothing | refuses, touches nothing |
+
+The recall folder need not exist: its nearest existing parent is resolved and the rest is added as it is, so that `jot install` creates nothing outside the settings, also when it goes on to fail or `$JOT_DIR` is wrong.
+`jot` makes the missing folders as plain ones, so the path stays right.
+A path with a gitignore pattern character gets no rule: Claude Code's documentation does not say how to escape one.
+
+The settings folder is never created: a missing one more likely means a wrong `$CLAUDE_CONFIG_DIR`.
 There is no backup: only one key changes, a no-op writes nothing, and someone else's value is only dropped with `--force`, which prints it.
 `serde_json`'s `preserve_order` keeps the other keys in place; it unifies across the workspace, which is harmless, as every record and hook type is a struct and nothing compares serialised maps.
 Later idea: a plugin "mod" (`$.ui.status`, internal for now) could pin the meter without touching settings.

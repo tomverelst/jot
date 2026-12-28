@@ -43,7 +43,9 @@ pub(crate) fn pointer(path: &Path) -> String {
     format!(
         "The conversation behind the brief is in {path}: the user's prompts, the replies and \
          the names of the tools used, but no tool output. When the brief is not enough, search \
-         that file by its full path; do not read it whole.",
+         that file, for example with `grep`, and do not read it whole. Write its full path out in \
+         each command: with a shell variable or another spelling of the path, Claude Code may ask \
+         the user first.",
         path = path.display()
     )
 }

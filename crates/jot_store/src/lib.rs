@@ -24,7 +24,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{self, Path, PathBuf};
 use std::str::FromStr;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use jot_proto::{BriefId, Kind, Recall, Record, Stored};
 
 /// The extension of a record file.
@@ -115,15 +115,21 @@ impl Store {
         }
     }
 
-    /// Every recall, in no particular order, with its full path.
+    /// Every recall, in no particular order, with its full path,
+    /// the store's root resolved through symlinks.
     ///
     /// # Errors
     ///
     /// When the folder cannot be listed.
     pub fn list_recalls(&self) -> Result<Vec<Recall>> {
-        // Absolute, as Claude reads the file from a folder of its own.
-        let root = path::absolute(&self.root)
-            .with_context(|| format!("resolving {}", self.root.display()))?;
+        // Resolved, as `jot install` writes the rule that allows reading it.
+        let root = match fs::canonicalize(&self.root) {
+            Ok(root) => root,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(err).with_context(|| format!("resolving {}", self.root.display()));
+            }
+        };
         let files = files(&folder(&root, Kind::Recall), RECALL_EXTENSION)?;
         Ok(files
             .into_iter()
@@ -160,6 +166,20 @@ impl Store {
         remove_file(&self.recall_path(id))
     }
 
+    /// The full path of the folder of recalls, with the store's root resolved
+    /// through symlinks. The folder need not exist, nor the root: `jot`
+    /// creates what is missing as plain folders. `recall` itself is never
+    /// followed: were it a symlink, what it leads to would not be `jot`'s.
+    ///
+    /// # Errors
+    ///
+    /// When the root cannot be resolved.
+    pub fn resolved_recall_folder(&self) -> Result<PathBuf> {
+        let root =
+            resolve(&self.root).with_context(|| format!("resolving {}", self.root.display()))?;
+        Ok(folder(&root, Kind::Recall))
+    }
+
     fn path<R: Record>(&self, id: &R::Id) -> PathBuf {
         folder(&self.root, R::KIND).join(format!("{id}.{EXTENSION}"))
     }
@@ -178,6 +198,33 @@ fn folder(root: &Path, kind: Kind) -> PathBuf {
         Kind::VersionWarning => "warned",
         Kind::Recall => "recall",
     })
+}
+
+/// `path`, absolute and resolved through symlinks as far as it exists.
+fn resolve(path: &Path) -> Result<PathBuf> {
+    let path = path::absolute(path)?;
+    let mut missing = Vec::new();
+    for existing in path.ancestors() {
+        match fs::canonicalize(existing) {
+            Ok(resolved) => {
+                return Ok(missing
+                    .into_iter()
+                    .rev()
+                    .fold(resolved, |path, name| path.join(name)));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if fs::symlink_metadata(existing).is_ok() {
+                    bail!("{} is a symlink that leads nowhere", existing.display());
+                }
+                let name = existing.file_name().with_context(|| {
+                    format!("{} does not exist and ends in `..`", existing.display())
+                })?;
+                missing.push(name);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    bail!("no part of it exists")
 }
 
 /// The files in `dir` named `<id>.<extension>`, with their ids; none when
@@ -576,7 +623,8 @@ mod tests {
         let (dir, store) = store();
         assert_eq!(store.list_recalls().unwrap(), []);
         store.write_recall(&id(BRIEF_ID), RECALL_TEXT).unwrap();
-        let path = dir.path().join(format!("recall/{BRIEF_ID}.txt"));
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let path = root.join(format!("recall/{BRIEF_ID}.txt"));
         assert_eq!(fs::read_to_string(&path).unwrap(), RECALL_TEXT);
         fs::write(dir.path().join("recall/Not An Id.txt"), "").unwrap();
         assert_eq!(
@@ -601,6 +649,32 @@ mod tests {
         };
         assert_eq!(mode("recall"), PRIVATE_FOLDER);
         assert_eq!(mode(&format!("recall/{BRIEF_ID}.txt")), PRIVATE_FILE);
+    }
+
+    #[test]
+    fn the_recall_folder_resolves_what_exists_of_the_root_and_creates_nothing() {
+        let (dir, _) = store();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let real = base.join("real");
+        let link = base.join("link");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let resolved = |root: PathBuf| Store::new(root).resolved_recall_folder();
+        assert_eq!(resolved(link.clone()).unwrap(), real.join("recall"));
+        assert_eq!(resolved(link.join("a/b")).unwrap(), real.join("a/b/recall"));
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+
+        std::os::unix::fs::symlink(&base, real.join("recall")).unwrap();
+        assert_eq!(
+            resolved(link).unwrap(),
+            real.join("recall"),
+            "a symlink for `recall` itself is not followed"
+        );
+        let dangling = base.join("dangling");
+        std::os::unix::fs::symlink(base.join("gone"), &dangling).unwrap();
+        for odd in [dangling, base.join("gone/../x")] {
+            assert!(resolved(odd.clone()).is_err(), "{}", odd.display());
+        }
     }
 
     /// Text a replaced file held.

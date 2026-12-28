@@ -428,6 +428,8 @@ fn jot_with_recall(jot: &Jot, store: &Path) -> (String, PathBuf) {
     assert!(!message.contains("not copied"), "{message}");
     let listing = jot.list(Path::new(FIXTURE_CWD)).unwrap();
     let id = listing.briefs.first().unwrap().brief.id.to_string();
+    // Resolved, as the `/clear` names it and `jot install` allows it.
+    let store = store.canonicalize().unwrap();
     let recall = store.join("recall").join(format!("{id}.txt"));
     assert!(recall.is_file(), "{}", recall.display());
     (id, recall)

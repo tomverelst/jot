@@ -40,6 +40,12 @@ claude plugin marketplace add tomverelst/jot
 claude plugin install jot@jot
 ```
 
+Then run this once, for the [status line](#status-line) and to let Claude search the [recall](#recall) without asking:
+
+```sh
+jot install
+```
+
 The binary and the plugin ship together, at the same version.
 When they differ, the first hook in each session says which versions it found and which to update; it never blocks anything.
 
@@ -76,8 +82,8 @@ From a shell:
 | `jot show <id>` | Print a brief |
 | `jot drop <id>` | Delete a brief and its recall |
 | `jot meter` | The status line: how full the context window is |
-| `jot install` | Set `jot meter` as the status line; `--force` replaces someone else's |
-| `jot uninstall` | Remove the `jot meter` status line |
+| `jot install` | Set `jot meter` as the status line and allow reading recalls; `--force` replaces someone else's status line |
+| `jot uninstall` | Remove the `jot meter` status line and the rule for recalls |
 
 ## Recall
 
@@ -90,7 +96,16 @@ When the copy cannot be made, the brief is saved all the same and `jot` says why
 Your prompts and Claude's replies are copied as they are, so a secret in one of them is in the recall too, as it is in Claude Code's own transcript.
 The recall is readable by your user only, and goes when its brief does: on `/jot drop`, `jot drop <id>`, or when the brief expires.
 
-Claude Code may ask before it reads or searches the recall, as it is outside the session's folder.
+The recall is outside the session's folder, so Claude Code asks before it reads it, unless a permission rule allows that.
+`jot install` adds that rule to `permissions.allow` in Claude Code's user settings: `Read(//<path to the store>/recall/**)`.
+It allows Claude, in every session, to read and search what is in the recall folder, with its file tools and with shell commands that only read, such as `grep`; it allows no writing, and nothing outside that folder.
+Run `jot install` again after you move the store (`JOT_DIR` or `CLAUDE_CONFIG_DIR`), and once after upgrading if you ran it with a `jot` that did not add the rule yet.
+Without the rule recalls work too, but Claude Code asks for each read.
+
+A store whose path contains `*`, `?`, a bracket, a brace or a backslash gets no rule, because the rule could then allow more than the recall folder.
+`jot uninstall` removes the rule for the store as it is now.
+A rule for another folder called `recall` is left and printed, as it may be from before the store moved or not `jot`'s at all; remove it by hand if you no longer need it.
+An empty `permissions.allow` is left too, as `jot` cannot tell whether it was there before.
 
 ## Status line
 
@@ -112,12 +127,12 @@ It sets `jot meter` as the status line in Claude Code's user settings, `$CLAUDE_
 A plugin cannot set the status line itself, so this is a separate step.
 The command is `jot meter` from your `PATH`, as the plugin's hooks run `jot hook`, so an upgraded or moved binary keeps working.
 Running it again changes nothing.
-When the status line already runs something else, `jot install` stops and says so; `jot install --force` replaces it and prints the old value, so you can put it back.
+When the status line already runs something else, `jot install` leaves it, says so and exits with an error, but still adds the rule for recalls; `jot install --force` replaces the status line and prints the old value, so you can put it back.
 `jot uninstall` removes the status line only when it is `jot meter`, and leaves anything else as it is.
 
 Both keep every other setting in its order, but write the file back with two-space indentation, as Claude Code does, so other whitespace and number spellings such as `1e3` come out normalised.
 An integer beyond 64 bits, or a decimal with more digits than a 64-bit float holds, is rounded.
-An empty file counts as no settings; a file that is not valid JSON, or that you made read-only, is left alone.
+An empty file counts as no settings; a file that is not valid JSON, whose `permissions` are not of the shape Claude Code expects, or that you made read-only, is left alone.
 Claude Code also writes this file, as when you change a setting with `/config`, and a change it makes while `jot install` runs is lost, so run it while no Claude Code session is changing settings.
 The new file replaces the old in one rename, keeping its permissions; a symlinked `settings.json` keeps its link and the file it points to is updated.
 

@@ -20,7 +20,8 @@
 //! environment the caller passes in. [`meter`] measures the context window
 //! for `jot meter` from the status line's input and, when that says nothing,
 //! the transcript. [`install`] sets or removes `jot meter` as the status
-//! line in Claude Code's settings, from the text the caller read.
+//! line, and the rule that allows reading recalls, in Claude Code's settings,
+//! from the text the caller read.
 //! [`recall`] makes the searchable copy of a brief's conversation from the
 //! transcript.
 

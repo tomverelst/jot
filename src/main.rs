@@ -11,9 +11,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use jot::{ClaudeProcess, Clock, Jot};
+use jot::{ClaudeProcess, Clock, Jot, SettingsReport};
 use jot_claude_hooks::{PLUGIN_MANIFEST, PluginManifest};
 use jot_proto::dirs::{self, Candidate, Env};
 use jot_store::Store;
@@ -103,15 +103,16 @@ enum Command {
     Meter,
     /// Called by Claude Code hooks, not by hand. Reads the hook payload on stdin.
     Hook,
-    /// Set `jot meter` as `statusLine` in the Claude Code user settings.
+    /// Set `jot meter` as `statusLine` in the Claude Code user settings, and
+    /// allow Claude to read recalls without asking.
     Install {
         /// Replace a status line that runs something else; the old one is
         /// printed, so it can be put back.
         #[arg(long)]
         force: bool,
     },
-    /// Remove `statusLine` from the Claude Code user settings when it is
-    /// `jot meter`.
+    /// Remove both from the Claude Code user settings; a `statusLine` only
+    /// when it is `jot meter`.
     Uninstall,
     /// List the briefs waiting for this folder.
     Ls,
@@ -161,20 +162,36 @@ fn main() -> Result<()> {
         }
         Command::Install { force } => {
             let settings = SettingsCandidates::resolve(&ProcessEnv)?;
-            writeln!(out, "{}", jot::install(&settings, force)?)?;
+            report(&mut out, &jot::install(&settings, &store()?, force)?)?;
         }
         Command::Uninstall => {
             let settings = SettingsCandidates::resolve(&ProcessEnv)?;
-            writeln!(out, "{}", jot::uninstall(&settings)?)?;
+            report(&mut out, &jot::uninstall(&settings, &store()?)?)?;
         }
+    }
+    Ok(())
+}
+
+/// Print what was done. What was refused is the error: the command did not do
+/// all it was asked, so it must not exit 0, even though the rest is done.
+fn report(out: &mut impl Write, report: &SettingsReport) -> Result<()> {
+    for done in &report.done {
+        writeln!(out, "{done}")?;
+    }
+    if !report.refused.is_empty() {
+        bail!(report.refused.join("\n"));
     }
     Ok(())
 }
 
 /// `jot` over the store the environment names and the system clock.
 fn build() -> Result<Jot> {
-    let root = StoreRootCandidates::resolve(&ProcessEnv)?;
-    Ok(Jot::new(Store::new(root), Clock::System))
+    Ok(Jot::new(store()?, Clock::System))
+}
+
+/// The store the environment names.
+fn store() -> Result<Store> {
+    Ok(Store::new(StoreRootCandidates::resolve(&ProcessEnv)?))
 }
 
 /// The version in the manifest of the plugin running this hook. `None` when

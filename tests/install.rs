@@ -37,6 +37,12 @@ impl Sandbox {
         self.config_dir.join("settings.json")
     }
 
+    /// The rule for the store in `home`, which does not exist yet.
+    fn rule(&self) -> String {
+        let home = self.home.canonicalize().unwrap();
+        format!("Read(/{}/jot/recall/**)", home.display())
+    }
+
     fn jot(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_jot"))
             .args(args)
@@ -71,21 +77,30 @@ fn install_then_uninstall_in_claude_config_dir() {
     let sandbox = Sandbox::new();
     let settings = shown(&sandbox.settings());
 
-    assert_eq!(
-        sandbox.stdout(&["install"]),
-        format!("Set the status line to `jot meter` in {settings}.\n")
+    let installed = sandbox.stdout(&["install"]);
+    assert!(
+        installed.starts_with(&format!(
+            "Set the status line to `jot meter` in {settings}.\n"
+        )),
+        "{installed}"
     );
-    assert_eq!(sandbox.read(), json!({ "statusLine": meter_status_line() }));
+    let rule = sandbox.rule();
+    assert!(installed.contains(&rule), "{installed}");
     assert_eq!(
-        sandbox.stdout(&["install"]),
-        format!("The status line is already `jot meter` in {settings}.\n")
+        sandbox.read(),
+        json!({ "statusLine": meter_status_line(), "permissions": { "allow": [rule] } })
     );
+    let again = sandbox.stdout(&["install"]);
+    assert!(again.starts_with("The status line is already"), "{again}");
 
-    assert_eq!(
-        sandbox.stdout(&["uninstall"]),
-        format!("Removed the `jot meter` status line from {settings}.\n")
+    let removed = sandbox.stdout(&["uninstall"]);
+    assert!(
+        removed.starts_with(&format!(
+            "Removed the `jot meter` status line from {settings}.\n"
+        )),
+        "{removed}"
     );
-    assert_eq!(sandbox.read(), json!({}));
+    assert_eq!(sandbox.read(), json!({ "permissions": { "allow": [] } }));
     assert!(
         !sandbox.home.join(".claude").exists(),
         "the home's configuration folder is left alone"
@@ -106,16 +121,25 @@ fn someone_elses_status_line_needs_force() {
         stderr.contains("`jot install --force` replaces it"),
         "{stderr}"
     );
-    assert_eq!(sandbox.read(), before);
+    let stdout = String::from_utf8(refused.stdout).unwrap();
+    assert!(stdout.contains(&sandbox.rule()), "{stdout}");
+    assert_eq!(
+        sandbox.read(),
+        json!({ "model": "opus", "statusLine": theirs, "permissions": { "allow": [sandbox.rule()] } }),
+        "the rule is added all the same"
+    );
 
     let uninstalled = sandbox.stdout(&["uninstall"]);
     assert!(uninstalled.contains("left it as it is"), "{uninstalled}");
-    assert_eq!(sandbox.read(), before);
+    assert_eq!(
+        sandbox.read(),
+        json!({ "model": "opus", "statusLine": theirs, "permissions": { "allow": [] } })
+    );
 
     let forced = sandbox.stdout(&["install", "--force"]);
     assert!(forced.contains(&theirs.to_string()), "{forced}");
     assert_eq!(
         sandbox.read(),
-        json!({ "model": "opus", "statusLine": meter_status_line() })
+        json!({ "model": "opus", "statusLine": meter_status_line(), "permissions": { "allow": [sandbox.rule()] } })
     );
 }
