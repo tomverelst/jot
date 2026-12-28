@@ -501,6 +501,32 @@ fn both_drops_and_a_prune_remove_the_recall() {
     assert!(!recall.exists(), "jot ls prunes it with its brief");
 }
 
+#[test]
+fn both_drops_remove_at_once_what_a_killed_write_left_of_the_recall() {
+    /// The `jot` process that was killed.
+    const KILLED_PID: u32 = 77;
+    let dir = tempfile::tempdir().unwrap();
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    let leave = |id: &str| {
+        let path = dir.path().join(format!("recall/{id}.tmp-{KILLED_PID}"));
+        let written = SystemTime::UNIX_EPOCH + Duration::from_secs(NOW);
+        File::create(&path).unwrap().set_modified(written).unwrap();
+        path
+    };
+
+    let (id, _) = jot_with_recall(&jot, dir.path());
+    let left = leave(&id);
+    let of_another_brief = leave("other1");
+    jot.hook(CLAUDE, event(EXPANSION_DROP)).unwrap();
+    assert!(!left.exists(), "/jot drop");
+
+    let (id, _) = jot_with_recall(&jot, dir.path());
+    let left = leave(&id);
+    jot.discard(&id).unwrap();
+    assert!(!left.exists(), "jot drop <id>");
+    assert!(of_another_brief.exists());
+}
+
 /// Something in the way of the `recall` folder of the store at `store`.
 fn block_recalls(store: &Path, with: &str) {
     let recall = store.join("recall");

@@ -27,7 +27,7 @@
 //!
 //! - Written by the `Stop` of the `/jot` turn, from its `last_assistant_message`, under the first free id of [`BriefId::candidates`].
 //! - Read by `/clear` (to load it), `/jot load <id>` (to check it exists and is unexpired), `/jot drop` (to check the brief it would drop is still there), `jot ls`, `jot show <id>`, `jot drop <id>` (to check the store holds it), and the saving `Stop`, whose new id must differ from every stored brief's ([`Records::free_id`]).
-//! - Deleted by `/jot drop` (the brief this process waits on), `jot drop <id>`, and a prune; both drops also remove its recall and every live `waiting/<pid>` that points at it.
+//! - Deleted by `/jot drop` (the brief this process waits on), `jot drop <id>`, and a prune; both drops also remove its recall, finished or not, and every live `waiting/<pid>` that points at it.
 //!   `/clear` does not delete it, so `jot ls` still lists it and `/jot load <id>` can bring it back.
 //!
 //! ## `pending/<pid>`
@@ -66,6 +66,7 @@
 //! - Read by Claude in the session after `/clear`, never by `jot`: a plan only knows whether a recall is there and its path, and the `/clear` that loads the brief passes that path on.
 //! - Deleted with its brief: by both drops, and by a prune when its brief is missing, expired or corrupt.
 //!   It has no `created` time of its own.
+//!   A drop also removes every unfinished one of its brief at once, however young: were a write under way, it then fails, and there is no brief left for it to belong to.
 //!   A prune also removes an unfinished one last written an hour ago or more: a write takes seconds, so a younger one may be under way.
 //! - An extra: when the recalls cannot be listed ([`Records::recalls_unread`]) or one cannot be deleted, briefs are saved, loaded, listed and dropped all the same, and the user is told.
 //!   A `recall` that is a symlink or not a folder counts as one that cannot be listed; it is never followed.
@@ -321,6 +322,16 @@ pub struct UnfinishedRecall {
     pub written: u64,
 }
 
+impl UnfinishedRecall {
+    /// The effect that deletes it.
+    fn removal(&self) -> Effect {
+        Effect::Remove(Key::UnfinishedRecall {
+            id: self.id.clone(),
+            pid: self.pid,
+        })
+    }
+}
+
 /// Every record in a store. Everything expires within two days, so the
 /// caller reads them all and the plans pick what they need.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -364,12 +375,7 @@ impl Records {
             self.unfinished_recalls
                 .iter()
                 .filter(|recall| now.saturating_sub(recall.written) >= UNFINISHED_IS_LEFT_AFTER)
-                .map(|recall| {
-                    Effect::Remove(Key::UnfinishedRecall {
-                        id: recall.id.clone(),
-                        pid: recall.pid,
-                    })
-                }),
+                .map(UnfinishedRecall::removal),
         );
         effects
     }
@@ -425,7 +431,8 @@ impl Records {
             .filter(|waiting| waiting.process_started == process_started)
     }
 
-    /// Deletes brief `id`, its recall and every live waiting pointer to it, so no
+    /// Deletes brief `id`, its recall, whatever processes wrote of that recall
+    /// without finishing, and every live waiting pointer to the brief, so no
     /// `/clear` looks for a brief that is gone. `/jot drop` and
     /// `jot drop <id>` both drop a brief this way. An expired or corrupt
     /// pointer is already read as absent and is left to a prune. Each
@@ -445,6 +452,12 @@ impl Records {
             .collect();
         // Whether or not these records list one: it may have been written since.
         effects.push(Effect::Remove(Key::Recall(id.clone())));
+        effects.extend(
+            self.unfinished_recalls
+                .iter()
+                .filter(|recall| recall.id == *id)
+                .map(UnfinishedRecall::removal),
+        );
         // The brief goes last: if applying fails partway, the brief survives and the drop can be run again.
         // A recall that cannot be deleted is no such failure; a prune tries it again.
         effects.push(Effect::Remove(Key::Brief(id.clone())));

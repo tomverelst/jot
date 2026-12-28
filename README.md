@@ -96,6 +96,7 @@ When the copy cannot be made, the brief is saved all the same and `jot` says why
 
 Your prompts and Claude's replies are copied as they are, so a secret in one of them is in the recall too, as it is in Claude Code's own transcript.
 The recall is readable by your user only, and goes when its brief does: on `/jot drop`, `jot drop <id>`, or when the brief expires.
+A drop also removes what a `jot` killed while writing the recall left of it.
 `jot` does not follow a `recall` folder that is a symlink: it then says so and saves briefs without recalls.
 
 The recall is outside the session's folder, so Claude Code asks before it reads it, unless a permission rule allows that.
