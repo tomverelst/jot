@@ -1,6 +1,6 @@
-//! `jot install` and `jot uninstall`: read Claude Code's settings file, let
-//! [`jot_proto::install`] decide, write what it returns and hand back what to
-//! print.
+//! `jot install` and `jot uninstall`: read Claude Code's settings file, find
+//! where the store keeps its recalls, let [`jot_proto::install`] decide,
+//! write what it returns in one go and hand back what to print.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -9,33 +9,51 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use jot_proto::install::{self, SettingsPlan};
+use jot_store::Store;
 
 /// The owner's write bit in a file's mode.
 const OWNER_WRITE: u32 = 0o200;
 
-/// `jot install`: set `jot meter` as the status line in the settings file at
-/// `settings`; with `force`, over someone else's. Returns what to print.
+/// What `jot install` or `jot uninstall` did, to print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsReport {
+    /// What is done, or was so already; one message per item.
+    pub done: Vec<String>,
+    /// What was asked for and is not done, and why.
+    pub refused: Vec<String>,
+}
+
+/// `jot install`: in the settings file at `settings`, set `jot meter` as the
+/// status line (with `force`, over someone else's) and allow Claude Code to
+/// read the recalls in `store` without asking.
 ///
 /// # Errors
 ///
 /// When the file cannot be read or written, its folder does not exist, or
-/// the plan refuses.
-pub fn install(settings: &Path, force: bool) -> Result<String> {
+/// it does not hold settings of the shape expected. Then neither is set.
+pub fn install(settings: &Path, store: &Store, force: bool) -> Result<SettingsReport> {
     let text = read_settings(settings)?;
-    let plan = install::install(settings, text.as_deref(), force)?;
+    let plan = install::install(settings, text.as_deref(), recall_rule(store), force)?;
     apply(settings, plan)
 }
 
-/// `jot uninstall`: remove the `jot meter` status line from the settings
-/// file at `settings`. Returns what to print.
+/// `jot uninstall`: remove both from the settings file at `settings`, as far
+/// as they are `jot`'s.
 ///
 /// # Errors
 ///
-/// When the file cannot be read or written, or does not hold a JSON object.
-pub fn uninstall(settings: &Path) -> Result<String> {
+/// As for [`install()`].
+pub fn uninstall(settings: &Path, store: &Store) -> Result<SettingsReport> {
     let text = read_settings(settings)?;
-    let plan = install::uninstall(settings, text.as_deref())?;
+    // Without a rule for this store, `jot install` added none.
+    let rule = recall_rule(store).ok();
+    let plan = install::uninstall(settings, text.as_deref(), rule.as_deref())?;
     apply(settings, plan)
+}
+
+/// The rule that allows reading the recalls in `store`.
+fn recall_rule(store: &Store) -> Result<String> {
+    install::recall_rule(&store.resolved_recall_folder()?)
 }
 
 /// The settings file's text, or `None` when there is none.
@@ -47,10 +65,10 @@ fn read_settings(settings: &Path) -> Result<Option<String>> {
     }
 }
 
-/// Write the plan's settings, if any, and return its message. A missing
+/// Write the plan's settings, if any, and return what to print. A missing
 /// folder is not created: it more likely means `$CLAUDE_CONFIG_DIR` names
 /// the wrong place than that Claude Code has never run.
-fn apply(settings: &Path, plan: SettingsPlan) -> Result<String> {
+fn apply(settings: &Path, plan: SettingsPlan) -> Result<SettingsReport> {
     if let Some(text) = plan.settings {
         if let Some(folder) = settings.parent().filter(|folder| !folder.is_dir()) {
             bail!(
@@ -66,7 +84,10 @@ fn apply(settings: &Path, plan: SettingsPlan) -> Result<String> {
         }
         jot_store::replace_file(settings, &text)?;
     }
-    Ok(plan.message)
+    Ok(SettingsReport {
+        done: plan.done,
+        refused: plan.refused,
+    })
 }
 
 /// Whether the file at `settings` exists and its owner may not write it: the
@@ -89,19 +110,14 @@ mod tests {
     /// Settings with an odd layout and no status line.
     const ODD_LAYOUT: &str = "{ \"theme\":\"dark\" }";
 
-    /// [`ODD_LAYOUT`] with the meter.
-    const ODD_LAYOUT_WITH_METER: &str = r#"{
-  "theme": "dark",
-  "statusLine": {
-    "type": "command",
-    "command": "jot meter"
-  }
-}
-"#;
-
     /// The meter in an odd layout.
     const METER_ODD_LAYOUT: &str =
         r#"{"statusLine":{"type":"command","command":"jot meter"},"theme":"dark"}"#;
+
+    /// A store in `dir`, which `jot install` does not create.
+    fn store_in(dir: &TempDir) -> Store {
+        Store::new(dir.path().join("jot"))
+    }
 
     fn settings_in(dir: &TempDir) -> std::path::PathBuf {
         dir.path().join("settings.json")
@@ -112,35 +128,45 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let settings = settings_in(&dir);
         fs::write(&settings, ODD_LAYOUT).unwrap();
-        install(&settings, false).unwrap();
-        assert_eq!(
-            fs::read_to_string(&settings).unwrap(),
-            ODD_LAYOUT_WITH_METER
-        );
-        uninstall(&settings).unwrap();
-        assert_eq!(
-            fs::read_to_string(&settings).unwrap(),
-            "{\n  \"theme\": \"dark\"\n}\n"
-        );
+        let store = store_in(&dir);
+        install(&settings, &store, false).unwrap();
+        let installed = fs::read_to_string(&settings).unwrap();
+        assert!(installed.contains("jot meter"), "{installed}");
+        assert!(installed.contains("/jot/recall/**)"), "{installed}");
+        assert!(!dir.path().join("jot").exists());
+
+        install(&settings, &store, false).unwrap();
+        assert_eq!(fs::read_to_string(&settings).unwrap(), installed);
+
+        uninstall(&settings, &store).unwrap();
+        let removed = fs::read_to_string(&settings).unwrap();
+        assert!(!removed.contains("jot"), "{removed}");
+        assert!(removed.contains("dark"), "{removed}");
     }
 
     #[test]
     fn a_plan_that_changes_nothing_leaves_the_file_byte_for_byte() {
         let dir = tempfile::tempdir().unwrap();
         let settings = settings_in(&dir);
-        fs::write(&settings, METER_ODD_LAYOUT).unwrap();
-        install(&settings, false).unwrap();
-        assert_eq!(fs::read_to_string(&settings).unwrap(), METER_ODD_LAYOUT);
+        let rule = recall_rule(&store_in(&dir)).unwrap();
+        let installed = METER_ODD_LAYOUT.replacen(
+            '{',
+            &format!("{{\"permissions\":{{\"allow\":[\"{rule}\"]}},"),
+            1,
+        );
+        fs::write(&settings, &installed).unwrap();
+        install(&settings, &store_in(&dir), false).unwrap();
+        assert_eq!(fs::read_to_string(&settings).unwrap(), installed);
         fs::write(&settings, ODD_LAYOUT).unwrap();
-        uninstall(&settings).unwrap();
+        uninstall(&settings, &store_in(&dir)).unwrap();
         assert_eq!(fs::read_to_string(&settings).unwrap(), ODD_LAYOUT);
     }
 
     /// Read-only for everyone.
     const READ_ONLY: u32 = 0o444;
 
-    fn install_without_force(settings: &Path) -> Result<String> {
-        install(settings, false)
+    fn install_without_force(settings: &Path, store: &Store) -> Result<SettingsReport> {
+        install(settings, store, false)
     }
 
     #[test]
@@ -150,13 +176,13 @@ mod tests {
         for (before, run) in [
             (
                 ODD_LAYOUT,
-                install_without_force as fn(&Path) -> Result<String>,
+                install_without_force as fn(&Path, &Store) -> Result<SettingsReport>,
             ),
             (METER_ODD_LAYOUT, uninstall),
         ] {
             fs::write(&settings, before).unwrap();
             fs::set_permissions(&settings, fs::Permissions::from_mode(READ_ONLY)).unwrap();
-            let err = run(&settings).unwrap_err();
+            let err = run(&settings, &store_in(&dir)).unwrap_err();
             assert!(err.to_string().contains("is read-only"), "{err:#}");
             assert_eq!(fs::read_to_string(&settings).unwrap(), before);
             fs::remove_file(&settings).unwrap();
@@ -167,7 +193,7 @@ mod tests {
     fn a_missing_folder_is_not_created() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("no-such-config");
-        let err = install(&folder.join("settings.json"), false).unwrap_err();
+        let err = install(&folder.join("settings.json"), &store_in(&dir), false).unwrap_err();
         assert!(
             err.to_string().starts_with(&folder.display().to_string()),
             "{err:#}"
@@ -179,7 +205,7 @@ mod tests {
     fn uninstall_without_a_file_creates_none() {
         let dir = tempfile::tempdir().unwrap();
         let settings = settings_in(&dir);
-        uninstall(&settings).unwrap();
+        uninstall(&settings, &store_in(&dir)).unwrap();
         assert!(!settings.exists());
     }
 }

@@ -77,6 +77,8 @@ pub struct Stop {
     pub prompt_id: Option<String>,
     /// The text of the turn's final assistant message.
     pub last_assistant_message: Option<String>,
+    /// The session's transcript, a JSONL file.
+    pub transcript_path: Option<PathBuf>,
 }
 
 /// `SessionStart` payload.
@@ -185,6 +187,15 @@ impl Output {
         }
     }
 
+    /// Show the user `text` too, on a line after any message already there.
+    pub fn add_message(&mut self, text: &str) {
+        let shown = self.system_message.get_or_insert_default();
+        if !shown.is_empty() {
+            shown.push('\n');
+        }
+        shown.push_str(text);
+    }
+
     /// Add `context` for the model, answering `hook_event_name`.
     #[must_use]
     pub fn context(hook_event_name: &str, context: impl Into<String>) -> Self {
@@ -264,6 +275,10 @@ mod tests {
                 session_id: FIXTURE_SESSION.to_owned(),
                 prompt_id: Some(FIXTURE_PROMPT_ID.to_owned()),
                 last_assistant_message: Some("BRIEF mid keep the exact error".to_owned()),
+                transcript_path: Some(PathBuf::from(
+                    "/home/user/.claude/projects/-home-user-project/\
+                     bb9ea4b7-b092-4c84-8211-f5f4c83e378e.jsonl"
+                )),
             })
         );
     }

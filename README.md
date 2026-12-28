@@ -40,6 +40,12 @@ claude plugin marketplace add tomverelst/jot
 claude plugin install jot@jot
 ```
 
+Then run this once, for the [status line](#status-line) and to let Claude search the [recall](#recall) without asking:
+
+```sh
+jot install
+```
+
 The binary and the plugin ship together, at the same version.
 When they differ, the first hook in each session says which versions it found and which to update; it never blocks anything.
 
@@ -63,6 +69,7 @@ A typical round:
 1. `/jot` (Claude checks the state of the work and writes the brief; jot reports `saved brief <id>`)
 2. `/clear` (the fresh session starts with the brief; jot reports `loaded brief <id>`)
 
+The fresh session is also told where a text copy of the previous conversation is, to search when the brief is not enough (see [Recall](#recall)).
 A brief is loaded once.
 To load it again, `/jot load <id>` and `/clear`.
 `/jot drop` and `/jot load` are handled by jot alone, without a model turn.
@@ -73,10 +80,34 @@ From a shell:
 |---|---|
 | `jot ls` | The briefs written in this folder, newest first; `*` marks one waiting for a `/clear` |
 | `jot show <id>` | Print a brief |
-| `jot drop <id>` | Delete a brief |
+| `jot drop <id>` | Delete a brief and its recall |
 | `jot meter` | The status line: how full the context window is |
-| `jot install` | Set `jot meter` as the status line; `--force` replaces someone else's |
-| `jot uninstall` | Remove the `jot meter` status line |
+| `jot install` | Set `jot meter` as the status line and allow reading recalls; `--force` replaces someone else's status line |
+| `jot uninstall` | Remove the `jot meter` status line and the rule for recalls |
+
+## Recall
+
+With each brief, `jot` saves a recall: a plain text copy of the conversation the brief was written from.
+It holds your prompts, Claude's replies and one line per tool call: the tool's name with the file, search pattern or description it was given.
+It leaves out tool output, shell commands, the text of edits, thinking, images and subagents' work.
+A very long conversation keeps its newest 2 MiB of text, and the first line then says that older text is left out.
+Only prompts that Claude Code marks as typed by you are copied, so messages from other agents, hooks and scripts stay out; a transcript from an older Claude Code, without those marks, gives a recall without your prompts.
+When the copy cannot be made, the brief is saved all the same and `jot` says why.
+
+Your prompts and Claude's replies are copied as they are, so a secret in one of them is in the recall too, as it is in Claude Code's own transcript.
+The recall is readable by your user only, and goes when its brief does: on `/jot drop`, `jot drop <id>`, or when the brief expires.
+`jot` does not follow a `recall` folder that is a symlink: it then says so and saves briefs without recalls.
+
+The recall is outside the session's folder, so Claude Code asks before it reads it, unless a permission rule allows that.
+`jot install` adds that rule to `permissions.allow` in Claude Code's user settings: `Read(//<path to the store>/recall/**)`.
+It allows Claude, in every session, to read and search what is in the recall folder, with its file tools and with shell commands that only read, such as `grep`; it allows no writing, and nothing outside that folder.
+Run `jot install` again after you move the store (`JOT_DIR` or `CLAUDE_CONFIG_DIR`), and once after upgrading if you ran it with a `jot` that did not add the rule yet.
+Without the rule recalls work too, but Claude Code asks for each read.
+
+A store whose path contains `*`, `?`, a bracket, a brace or a backslash gets no rule, because the rule could then allow more than the recall folder.
+`jot uninstall` removes the rule for the store as it is now.
+A rule for another folder called `recall` is left and printed, as it may be from before the store moved or not `jot`'s at all; remove it by hand if you no longer need it.
+An empty `permissions.allow` is left too, as `jot` cannot tell whether it was there before.
 
 ## Status line
 
@@ -98,12 +129,12 @@ It sets `jot meter` as the status line in Claude Code's user settings, `$CLAUDE_
 A plugin cannot set the status line itself, so this is a separate step.
 The command is `jot meter` from your `PATH`, as the plugin's hooks run `jot hook`, so an upgraded or moved binary keeps working.
 Running it again changes nothing.
-When the status line already runs something else, `jot install` stops and says so; `jot install --force` replaces it and prints the old value, so you can put it back.
+When the status line already runs something else, `jot install` leaves it, says so and exits with an error, but still adds the rule for recalls; `jot install --force` replaces the status line and prints the old value, so you can put it back.
 `jot uninstall` removes the status line only when it is `jot meter`, and leaves anything else as it is.
 
 Both keep every other setting in its order, but write the file back with two-space indentation, as Claude Code does, so other whitespace and number spellings such as `1e3` come out normalised.
 An integer beyond 64 bits, or a decimal with more digits than a 64-bit float holds, is rounded.
-An empty file counts as no settings; a file that is not valid JSON, or that you made read-only, is left alone.
+An empty file counts as no settings; a file that is not valid JSON, whose `permissions` are not of the shape Claude Code expects, or that you made read-only, is left alone.
 Claude Code also writes this file, as when you change a setting with `/config`, and a change it makes while `jot install` runs is lost, so run it while no Claude Code session is changing settings.
 The new file replaces the old in one rename, keeping its permissions; a symlinked `settings.json` keeps its link and the file it points to is updated.
 
@@ -121,6 +152,7 @@ The warning is words rather than a sign such as `!`, because screen readers skip
 Briefs are kept in `jot` inside Claude Code's configuration folder (`~/.claude/jot`, or `$CLAUDE_CONFIG_DIR/jot` when you set `CLAUDE_CONFIG_DIR`) and removed by the first `/jot`, `/clear` or `jot ls` after they turn 48 hours old.
 A `/clear` only loads a brief written in the same running Claude Code: `jot` tells it apart by its pid and when it started, so a later Claude Code that gets the same pid loads nothing.
 Upgrading from `jot` 0.1.0 drops a brief waiting at that moment (the next `/clear` is a normal clear); `/jot load <id>` makes it the waiting one again.
+Recalls are in its `recall` folder, one `<id>.txt` per brief.
 Each brief also records the folder it was written in, which `jot ls` lists by.
 Set `JOT_DIR` to keep them somewhere else; it wins over both.
 

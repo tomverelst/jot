@@ -11,9 +11,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use jot::{ClaudeProcess, Clock, Jot};
+use jot::{ClaudeProcess, Clock, Jot, SettingsReport};
 use jot_claude_hooks::{PLUGIN_MANIFEST, PluginManifest};
 use jot_proto::dirs::{self, Candidate, Env};
 use jot_store::Store;
@@ -103,15 +103,16 @@ enum Command {
     Meter,
     /// Called by Claude Code hooks, not by hand. Reads the hook payload on stdin.
     Hook,
-    /// Set `jot meter` as `statusLine` in the Claude Code user settings.
+    /// Set `jot meter` as `statusLine` in the Claude Code user settings, and
+    /// allow Claude to read recalls without asking.
     Install {
         /// Replace a status line that runs something else; the old one is
         /// printed, so it can be put back.
         #[arg(long)]
         force: bool,
     },
-    /// Remove `statusLine` from the Claude Code user settings when it is
-    /// `jot meter`.
+    /// Remove both from the Claude Code user settings; a `statusLine` only
+    /// when it is `jot meter`.
     Uninstall,
     /// List the briefs waiting for this folder.
     Ls,
@@ -139,12 +140,15 @@ fn main() -> Result<()> {
         }
         Command::Ls => {
             let cwd = std::env::current_dir().context("reading the current folder")?;
-            cli::write_listing(&mut out, &build()?.list(&cwd)?)?;
+            let listing = build()?.list(&cwd)?;
+            cli::write_listing(&mut out, &listing)?;
+            warn(listing.notice.as_deref());
         }
         Command::Show { id } => writeln!(out, "{}", build()?.show(&id)?.text)?,
         Command::Drop { id } => {
-            build()?.discard(&id)?;
+            let notice = build()?.discard(&id)?;
             writeln!(out, "Dropped brief {id}.")?;
+            warn(notice.as_deref());
         }
         Command::Meter => {
             let colours = meter_colours(std::env::var_os(NO_COLOR_ENV).as_deref());
@@ -161,20 +165,44 @@ fn main() -> Result<()> {
         }
         Command::Install { force } => {
             let settings = SettingsCandidates::resolve(&ProcessEnv)?;
-            writeln!(out, "{}", jot::install(&settings, force)?)?;
+            report(&mut out, &jot::install(&settings, &store()?, force)?)?;
         }
         Command::Uninstall => {
             let settings = SettingsCandidates::resolve(&ProcessEnv)?;
-            writeln!(out, "{}", jot::uninstall(&settings)?)?;
+            report(&mut out, &jot::uninstall(&settings, &store()?)?)?;
         }
+    }
+    Ok(())
+}
+
+/// Tell the user on stderr what went wrong beside the command, which did what
+/// it was asked.
+fn warn(notice: Option<&str>) {
+    if let Some(notice) = notice {
+        writeln!(io::stderr(), "{notice}").ok();
+    }
+}
+
+/// Print what was done. What was refused is the error: the command did not do
+/// all it was asked, so it must not exit 0, even though the rest is done.
+fn report(out: &mut impl Write, report: &SettingsReport) -> Result<()> {
+    for done in &report.done {
+        writeln!(out, "{done}")?;
+    }
+    if !report.refused.is_empty() {
+        bail!(report.refused.join("\n"));
     }
     Ok(())
 }
 
 /// `jot` over the store the environment names and the system clock.
 fn build() -> Result<Jot> {
-    let root = StoreRootCandidates::resolve(&ProcessEnv)?;
-    Ok(Jot::new(Store::new(root), Clock::System))
+    Ok(Jot::new(store()?, Clock::System))
+}
+
+/// The store the environment names.
+fn store() -> Result<Store> {
+    Ok(Store::new(StoreRootCandidates::resolve(&ProcessEnv)?))
 }
 
 /// The version in the manifest of the plugin running this hook. `None` when

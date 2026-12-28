@@ -10,11 +10,17 @@
 //! a `message.id`, each with one content block and the same `usage`; never
 //! add usage up across lines.
 //!
+//! [`conversation_text`] turns a transcript into plain text to search.
+//!
 //! The crate is sans-io: it turns text the caller read into values. It knows
 //! nothing about what the caller does with them.
 
+mod conversation;
+
 use anyhow::Result;
 use serde::{Deserialize, Deserializer};
+
+pub use crate::conversation::{MAX_LINE_CHARS, conversation_text};
 
 /// One line of a transcript, by `type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

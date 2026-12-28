@@ -1,10 +1,12 @@
-//! `jot`'s store: each record a JSON file under one root folder.
+//! `jot`'s store: each record a file under one root folder, JSON but for the recalls.
 //!
 //! ```text
 //! briefs/<id>.json    Kind::Brief, by brief id
 //! pending/<pid>.json  Kind::Pending, by Claude Code pid
 //! waiting/<pid>.json  Kind::Waiting, by Claude Code pid
 //! warned/<pid>.json   Kind::VersionWarning, by Claude Code pid
+//! recall/<id>.txt     Kind::Recall, by brief id; private to the user
+//! recall/<id>.tmp-<pid>  one being written by process <pid>, or left when it was killed
 //! ```
 //!
 //! What each record holds, who writes, reads and deletes it, and when it expires are described once, in the module doc of `crates/jot_proto/src/record.rs`.
@@ -17,16 +19,33 @@
 //! file, such as Claude Code's settings for `jot install`.
 
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{self, Path, PathBuf};
+use std::str::FromStr;
+use std::time::UNIX_EPOCH;
 
-use anyhow::{Context, Result};
-use jot_proto::{Kind, Record, Stored};
+use anyhow::{Context, Result, bail};
+use jot_proto::{BriefId, Kind, Recall, Record, Stored, UnfinishedRecall};
 
 /// The extension of a record file.
 const EXTENSION: &str = "json";
+
+/// The extension of a recall, which is plain text.
+const RECALL_EXTENSION: &str = "txt";
+
+/// The mode of the folder of recalls: a conversation is its user's only.
+const PRIVATE_FOLDER: u32 = 0o700;
+
+/// The bits of a folder's mode that let anyone but its owner in.
+const OPEN_TO_OTHERS: u32 = 0o077;
+
+/// The extension of a temporary file, ahead of the pid that writes it.
+const TEMPORARY: &str = "tmp-";
+
+/// The mode of a recall.
+const PRIVATE_FILE: u32 = 0o600;
 
 /// The records under one root folder.
 #[derive(Debug, Clone)]
@@ -48,27 +67,8 @@ impl Store {
     ///
     /// When the folder cannot be listed.
     pub fn list<R: Record>(&self) -> Result<Vec<Stored<R>>> {
-        let dir = self.dir::<R>();
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(err).with_context(|| format!("listing {}", dir.display())),
-        };
         let mut records = Vec::new();
-        for entry in entries {
-            let path = entry
-                .with_context(|| format!("listing {}", dir.display()))?
-                .path();
-            if path.extension() != Some(OsStr::new(EXTENSION)) {
-                continue;
-            }
-            let Some(id) = path
-                .file_stem()
-                .and_then(OsStr::to_str)
-                .and_then(|stem| stem.parse::<R::Id>().ok())
-            else {
-                continue;
-            };
+        for (id, path) in files::<R::Id>(&folder(&self.root, R::KIND), EXTENSION)? {
             match read_json::<R>(&path) {
                 // Removed since the folder was listed.
                 Ok(None) => {}
@@ -100,12 +100,7 @@ impl Store {
     ///
     /// When the file exists but cannot be removed.
     pub fn remove<R: Record>(&self, id: &R::Id) -> Result<bool> {
-        let path = self.path::<R>(id);
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(true),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(err).with_context(|| format!("removing {}", path.display())),
-        }
+        remove_file(&self.path::<R>(id))
     }
 
     /// Delete the record with this id only if, read again now, it is
@@ -128,17 +123,249 @@ impl Store {
         }
     }
 
-    fn dir<R: Record>(&self) -> PathBuf {
-        self.root.join(match R::KIND {
-            Kind::Brief => "briefs",
-            Kind::Waiting => "waiting",
-            Kind::Pending => "pending",
-            Kind::VersionWarning => "warned",
-        })
+    /// Every recall, in no particular order, with its full path,
+    /// the store's root resolved through symlinks.
+    ///
+    /// # Errors
+    ///
+    /// When the folder cannot be listed, or is not a folder but a symlink,
+    /// say.
+    pub fn list_recalls(&self) -> Result<Vec<Recall>> {
+        // Resolved, as `jot install` writes the rule that allows reading it.
+        let root = match fs::canonicalize(&self.root) {
+            Ok(root) => root,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(err).with_context(|| format!("resolving {}", self.root.display()));
+            }
+        };
+        let Some(dir) = recall_folder(&root)? else {
+            return Ok(Vec::new());
+        };
+        Ok(files(&dir, RECALL_EXTENSION)?
+            .into_iter()
+            .map(|(id, path)| Recall { id, path })
+            .collect())
+    }
+
+    /// Every temporary file of a recall, in no particular order: one a
+    /// process is writing now, or one a killed process left.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::list_recalls`].
+    pub fn list_unfinished_recalls(&self) -> Result<Vec<UnfinishedRecall>> {
+        let Some(dir) = recall_folder(&self.root)? else {
+            return Ok(Vec::new());
+        };
+        let mut unfinished = Vec::new();
+        for entry in fs::read_dir(&dir).with_context(|| format!("listing {}", dir.display()))? {
+            let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
+            let Some((id, pid)) = entry.file_name().to_str().and_then(unfinished_name) else {
+                continue;
+            };
+            let written = match entry.metadata().and_then(|meta| meta.modified()) {
+                Ok(written) => written,
+                // Finished since the folder was listed.
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| format!("reading {}", entry.path().display()));
+                }
+            };
+            unfinished.push(UnfinishedRecall {
+                id,
+                pid,
+                written: written
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs()),
+            });
+        }
+        Ok(unfinished)
+    }
+
+    /// Write the recall of brief `id`, readable by the user only from the
+    /// moment the file exists. A folder others can open is closed to them
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// When the folder or the file cannot be written, or `recall` is not a
+    /// folder but a symlink, say, which is never followed.
+    pub fn write_recall(&self, id: &BriefId, text: &str) -> Result<()> {
+        fs::create_dir_all(&self.root)
+            .with_context(|| format!("creating {}", self.root.display()))?;
+        let dir = folder(&self.root, Kind::Recall);
+        match DirBuilder::new().mode(PRIVATE_FOLDER).create(&dir) {
+            Err(err) if err.kind() != ErrorKind::AlreadyExists => {
+                return Err(err).with_context(|| format!("creating {}", dir.display()));
+            }
+            _ => {}
+        }
+        recall_folder(&self.root)?;
+        let mode = fs::symlink_metadata(&dir)
+            .with_context(|| format!("reading {}", dir.display()))?
+            .permissions()
+            .mode();
+        if mode & OPEN_TO_OTHERS != 0 {
+            fs::set_permissions(&dir, Permissions::from_mode(PRIVATE_FOLDER))
+                .with_context(|| format!("closing {} to other users", dir.display()))?;
+        }
+        let private = Permissions::from_mode(PRIVATE_FILE);
+        replace(&self.recall_path(id), text, Some(private))
+    }
+
+    /// Delete the recall of brief `id`. Returns whether it existed.
+    ///
+    /// # Errors
+    ///
+    /// When the file exists but cannot be removed, or `recall` is not a
+    /// folder but a symlink, say, which is never followed.
+    pub fn remove_recall(&self, id: &BriefId) -> Result<bool> {
+        match recall_folder(&self.root)? {
+            Some(_) => remove_file(&self.recall_path(id)),
+            None => Ok(false),
+        }
+    }
+
+    /// Delete the temporary file process `pid` left of the recall of brief
+    /// `id`. Returns whether it existed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::remove_recall`].
+    pub fn remove_unfinished_recall(&self, id: &BriefId, pid: u32) -> Result<bool> {
+        match recall_folder(&self.root)? {
+            Some(_) => remove_file(&temporary(&self.recall_path(id), pid)),
+            None => Ok(false),
+        }
+    }
+
+    /// The full path of the folder of recalls, with the store's root resolved
+    /// through symlinks. The folder need not exist, nor the root: `jot`
+    /// creates what is missing as plain folders. `recall` itself is never
+    /// followed: were it a symlink, what it leads to would not be `jot`'s.
+    ///
+    /// # Errors
+    ///
+    /// When the root cannot be resolved.
+    pub fn resolved_recall_folder(&self) -> Result<PathBuf> {
+        let root =
+            resolve(&self.root).with_context(|| format!("resolving {}", self.root.display()))?;
+        Ok(folder(&root, Kind::Recall))
     }
 
     fn path<R: Record>(&self, id: &R::Id) -> PathBuf {
-        self.dir::<R>().join(format!("{id}.{EXTENSION}"))
+        folder(&self.root, R::KIND).join(format!("{id}.{EXTENSION}"))
+    }
+
+    fn recall_path(&self, id: &BriefId) -> PathBuf {
+        folder(&self.root, Kind::Recall).join(format!("{id}.{RECALL_EXTENSION}"))
+    }
+}
+
+/// The folder under `root` that holds the records of this kind.
+fn folder(root: &Path, kind: Kind) -> PathBuf {
+    root.join(match kind {
+        Kind::Brief => "briefs",
+        Kind::Waiting => "waiting",
+        Kind::Pending => "pending",
+        Kind::VersionWarning => "warned",
+        Kind::Recall => "recall",
+    })
+}
+
+/// The folder of recalls under `root`, or `None` when there is none yet.
+///
+/// # Errors
+///
+/// When something else has its name. A symlink is not followed: what it leads
+/// to is not `jot`'s to list, change or delete.
+fn recall_folder(root: &Path) -> Result<Option<PathBuf>> {
+    let dir = folder(root, Kind::Recall);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => Ok(Some(dir)),
+        Ok(meta) if meta.is_symlink() => {
+            bail!("{} is a symlink, which jot does not follow", dir.display())
+        }
+        Ok(_) => bail!("{} is not a folder", dir.display()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("reading {}", dir.display())),
+    }
+}
+
+/// The file process `pid` writes the new text of `target` to before renaming
+/// it to `target`.
+fn temporary(target: &Path, pid: u32) -> PathBuf {
+    target.with_extension(format!("{TEMPORARY}{pid}"))
+}
+
+/// The brief id and pid in the name [`temporary`] gives a recall's file.
+fn unfinished_name(name: &str) -> Option<(BriefId, u32)> {
+    let (id, extension) = name.split_once('.')?;
+    let pid = extension.strip_prefix(TEMPORARY)?;
+    Some((id.parse().ok()?, pid.parse().ok()?))
+}
+
+/// `path`, absolute and resolved through symlinks as far as it exists.
+fn resolve(path: &Path) -> Result<PathBuf> {
+    let path = path::absolute(path)?;
+    let mut missing = Vec::new();
+    for existing in path.ancestors() {
+        match fs::canonicalize(existing) {
+            Ok(resolved) => {
+                return Ok(missing
+                    .into_iter()
+                    .rev()
+                    .fold(resolved, |path, name| path.join(name)));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if fs::symlink_metadata(existing).is_ok() {
+                    bail!("{} is a symlink that leads nowhere", existing.display());
+                }
+                let name = existing.file_name().with_context(|| {
+                    format!("{} does not exist and ends in `..`", existing.display())
+                })?;
+                missing.push(name);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    bail!("no part of it exists")
+}
+
+/// The files in `dir` named `<id>.<extension>`, with their ids; none when
+/// there is no such folder.
+fn files<Id: FromStr>(dir: &Path, extension: &str) -> Result<Vec<(Id, PathBuf)>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).with_context(|| format!("listing {}", dir.display())),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry
+            .with_context(|| format!("listing {}", dir.display()))?
+            .path();
+        if path.extension() != Some(OsStr::new(extension)) {
+            continue;
+        }
+        let id = path
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .and_then(|stem| stem.parse().ok());
+        if let Some(id) = id {
+            files.push((id, path));
+        }
+    }
+    Ok(files)
+}
+
+/// Delete the file. Returns whether it existed.
+fn remove_file(path: &Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("removing {}", path.display())),
     }
 }
 
@@ -188,16 +415,22 @@ pub fn replace_file(path: &Path, text: &str) -> Result<()> {
         Err(err) if err.kind() == ErrorKind::NotFound => None,
         Err(err) => return Err(err).with_context(|| format!("reading {}", target.display())),
     };
-    let tmp = target.with_extension(format!("tmp-{}", std::process::id()));
+    replace(&target, text, permissions)
+}
+
+/// Replace `target`, not a symlink, with `text`, as [`replace_file`]
+/// describes, with `permissions`, or the default ones.
+fn replace(target: &Path, text: &str, permissions: Option<Permissions>) -> Result<()> {
+    let tmp = temporary(target, std::process::id());
     let replaced = write_new(&tmp, text, permissions).and_then(|()| {
-        fs::rename(&tmp, &target).with_context(|| format!("writing {}", target.display()))
+        fs::rename(&tmp, target).with_context(|| format!("writing {}", target.display()))
     });
     if replaced.is_err() {
         // Best effort: the error that matters is the one being returned.
         fs::remove_file(&tmp).ok();
     }
     replaced?;
-    sync_folder_of(&target);
+    sync_folder_of(target);
     Ok(())
 }
 
@@ -214,7 +447,7 @@ fn sync_folder_of(path: &Path) {
 
 /// Create `path`, which must not exist, with `permissions` as far as the
 /// umask allows, or the default ones, before any byte is written.
-fn create_with(path: &Path, permissions: Option<&fs::Permissions>) -> Result<fs::File> {
+fn create_with(path: &Path, permissions: Option<&Permissions>) -> Result<fs::File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     if let Some(permissions) = permissions {
@@ -227,7 +460,7 @@ fn create_with(path: &Path, permissions: Option<&fs::Permissions>) -> Result<fs:
 
 /// Create `path` afresh with `text`, with `permissions` from the start when
 /// given, else the default ones.
-fn write_new(path: &Path, text: &str, permissions: Option<fs::Permissions>) -> Result<()> {
+fn write_new(path: &Path, text: &str, permissions: Option<Permissions>) -> Result<()> {
     // A leftover from an earlier run with the same pid.
     match fs::remove_file(path) {
         Err(err) if err.kind() != ErrorKind::NotFound => {
@@ -488,6 +721,96 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
+    /// What a recall holds.
+    const RECALL_TEXT: &str = "=== user ===\nFix the parser\n";
+
+    #[test]
+    fn a_recall_is_listed_by_its_brief_and_full_path_until_removed() {
+        let (dir, store) = store();
+        assert_eq!(store.list_recalls().unwrap(), []);
+        store.write_recall(&id(BRIEF_ID), RECALL_TEXT).unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let path = root.join(format!("recall/{BRIEF_ID}.txt"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), RECALL_TEXT);
+        fs::write(dir.path().join("recall/Not An Id.txt"), "").unwrap();
+        assert_eq!(
+            store.list_recalls().unwrap(),
+            [Recall {
+                id: id(BRIEF_ID),
+                path,
+            }]
+        );
+        assert!(store.remove_recall(&id(BRIEF_ID)).unwrap());
+        assert!(!store.remove_recall(&id(BRIEF_ID)).unwrap());
+        assert_eq!(store.list_recalls().unwrap(), []);
+    }
+
+    #[test]
+    fn a_recall_and_its_folder_are_private() {
+        let (dir, store) = store();
+        store.write_recall(&id(BRIEF_ID), RECALL_TEXT).unwrap();
+        let mode = |path: &str| {
+            let meta = fs::metadata(dir.path().join(path)).unwrap();
+            meta.permissions().mode() & PERMISSION_BITS
+        };
+        assert_eq!(mode("recall"), PRIVATE_FOLDER);
+        assert_eq!(mode(&format!("recall/{BRIEF_ID}.txt")), PRIVATE_FILE);
+    }
+
+    #[test]
+    fn a_recall_folder_open_to_others_is_closed_on_the_next_write() {
+        let (dir, store) = store();
+        let recall = dir.path().join("recall");
+        fs::create_dir(&recall).unwrap();
+        fs::set_permissions(&recall, Permissions::from_mode(0o777)).unwrap();
+        store.write_recall(&id(BRIEF_ID), RECALL_TEXT).unwrap();
+        let mode = fs::metadata(&recall).unwrap().permissions().mode();
+        assert_eq!(mode & PERMISSION_BITS, PRIVATE_FOLDER);
+    }
+
+    #[test]
+    fn a_recall_folder_that_is_a_symlink_is_left_alone() {
+        let (dir, store) = store();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::set_permissions(&elsewhere, Permissions::from_mode(0o755)).unwrap();
+        let theirs = elsewhere.join(format!("{BRIEF_ID}.txt"));
+        fs::write(&theirs, "theirs").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join("recall")).unwrap();
+        assert!(store.write_recall(&id(BRIEF_ID), RECALL_TEXT).is_err());
+        assert!(store.remove_recall(&id(BRIEF_ID)).is_err());
+        assert!(store.list_recalls().is_err());
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "theirs");
+        let mode = fs::metadata(&elsewhere).unwrap().permissions().mode();
+        assert_eq!(mode & PERMISSION_BITS, 0o755);
+    }
+
+    #[test]
+    fn the_recall_folder_resolves_what_exists_of_the_root_and_creates_nothing() {
+        let (dir, _) = store();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let real = base.join("real");
+        let link = base.join("link");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let resolved = |root: PathBuf| Store::new(root).resolved_recall_folder();
+        assert_eq!(resolved(link.clone()).unwrap(), real.join("recall"));
+        assert_eq!(resolved(link.join("a/b")).unwrap(), real.join("a/b/recall"));
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+
+        std::os::unix::fs::symlink(&base, real.join("recall")).unwrap();
+        assert_eq!(
+            resolved(link).unwrap(),
+            real.join("recall"),
+            "a symlink for `recall` itself is not followed"
+        );
+        let dangling = base.join("dangling");
+        std::os::unix::fs::symlink(base.join("gone"), &dangling).unwrap();
+        for odd in [dangling, base.join("gone/../x")] {
+            assert!(resolved(odd.clone()).is_err(), "{}", odd.display());
+        }
+    }
+
     /// Text a replaced file held.
     const OLD_TEXT: &str = "old";
     /// Text that replaces it.
@@ -511,7 +834,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         fs::write(&path, OLD_TEXT).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(OWNER_ONLY)).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(OWNER_ONLY)).unwrap();
         replace_file(&path, NEW_TEXT).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), NEW_TEXT);
         let mode = fs::metadata(&path).unwrap().permissions().mode();
@@ -522,7 +845,7 @@ mod tests {
     fn a_private_files_temporary_copy_is_private_before_it_holds_text() {
         let dir = tempfile::tempdir().unwrap();
         let tmp = dir.path().join("settings.tmp-1");
-        let owner_only = fs::Permissions::from_mode(OWNER_ONLY);
+        let owner_only = Permissions::from_mode(OWNER_ONLY);
         let _file = create_with(&tmp, Some(&owner_only)).unwrap();
         let meta = fs::metadata(&tmp).unwrap();
         assert_eq!(meta.len(), 0);

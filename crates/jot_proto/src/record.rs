@@ -1,9 +1,9 @@
 //! The records `jot` keeps, how a store keys them, and the changes a plan makes to them.
 //!
-//! This is the one reference for the four kinds of [`Record`].
+//! This is the one reference for the five kinds: the four that are a [`Record`], kept as JSON, and the [`Recall`], kept as plain text.
 //! The store (`jot_store`) only reads, writes, lists and removes them; what has expired, what is corrupt and what goes is decided here and in the plans of [`crate::hook`] and [`crate::command`].
 //!
-//! # The four kinds
+//! # The five kinds
 //!
 //! | Kind | Store path | Holds | Key |
 //! |------|------------|-------|-----|
@@ -11,8 +11,9 @@
 //! | [`Kind::Pending`] | `pending/<pid>.json` | the `/jot` [`Turn`] in flight: its `prompt_id`, session, worktree and level | Claude Code pid |
 //! | [`Kind::Waiting`] | `waiting/<pid>.json` | a [`Waiting`] pointer: the id of the brief the next `/clear` loads, and when the process that set it started | Claude Code pid |
 //! | [`Kind::VersionWarning`] | `warned/<pid>.json` | the [`VersionWarning`] last shown: its session and the two versions | Claude Code pid |
+//! | [`Kind::Recall`] | `recall/<id>.txt` | the conversation a brief was written from, as text to search (see [`crate::recall`]) | [`BriefId`] |
 //!
-//! Only briefs are keyed by id.
+//! Briefs and recalls are keyed by brief id.
 //! The other three are keyed by pid alone, so a process has at most one of each, and writing a new one replaces the old.
 //! The operating system reuses pids, so a record keyed by a pid may be one an earlier process with that pid left, within the 48 hours before it expires.
 //! Only the waiting pointer needs to tell the two apart, and it holds the start time of the process that set it ([`StartTime`]); see [Pid reuse](#pid-reuse).
@@ -22,7 +23,7 @@
 //!
 //! - Written by the `Stop` of the `/jot` turn, from its `last_assistant_message`, under the first free id of [`BriefId::candidates`].
 //! - Read by `/clear` (to load it), `/jot load <id>` (to check it exists and is unexpired), `/jot drop` (to check the brief it would drop is still there), `jot ls`, `jot show <id>`, `jot drop <id>` (to check the store holds it), and the saving `Stop`, whose new id must differ from every stored brief's ([`Records::free_id`]).
-//! - Deleted by `/jot drop` (the brief this process waits on), `jot drop <id>`, and a prune; both drops also remove every live `waiting/<pid>` that points at it.
+//! - Deleted by `/jot drop` (the brief this process waits on), `jot drop <id>`, and a prune; both drops also remove its recall and every live `waiting/<pid>` that points at it.
 //!   `/clear` does not delete it, so `jot ls` still lists it and `/jot load <id>` can bring it back.
 //!
 //! ## `pending/<pid>`
@@ -52,13 +53,28 @@
 //! - Deleted only by a prune.
 //!   `/clear` starts a new session id, so the new session is warned once too.
 //!
-//! # Why four records
+//! ## `recall/<id>`
+//!
+//! - Written by the `Stop` that saves brief `<id>`, after the brief and the pointer ([`Effect::SaveRecall`]), from the end of the session's transcript.
+//!   When that fails, or the `Stop` names no transcript, the brief and the pointer stand and the user is told why there is no recall.
+//!   The folder is readable by its owner only, also when it was there with a wider mode, and so is each file from the moment it exists.
+//!   It is written as `recall/<id>.tmp-<pid>` first; a process killed while writing leaves that file ([`UnfinishedRecall`]).
+//! - Read by Claude in the session after `/clear`, never by `jot`: a plan only knows whether a recall is there and its path, and the `/clear` that loads the brief passes that path on.
+//! - Deleted with its brief: by both drops, and by a prune when its brief is missing, expired or corrupt.
+//!   It has no `created` time of its own.
+//!   A prune also removes an unfinished one last written an hour ago or more: a write takes seconds, so a younger one may be under way.
+//! - An extra: when the recalls cannot be listed ([`Records::recalls_unread`]) or one cannot be deleted, briefs are saved, loaded, listed and dropped all the same, and the user is told.
+//!   A `recall` that is a symlink or not a folder counts as one that cannot be listed; it is never followed.
+//!   A `Stop` says nothing about the listing, as it fires after every turn; when it saves a brief, it says why that has no recall.
+//!
+//! # Why five records
 //!
 //! - A pending turn exists before any brief text does.
 //!   The expansion knows the level and the `prompt_id`; only the `Stop` with the same `prompt_id` has the final message.
 //!   Matching on `prompt_id` keeps any other turn's message from being saved as the brief.
 //! - The waiting pointer is keyed by pid because `/clear` keeps the Claude Code process but starts a new session id: the pid is what the `Stop` and the `SessionStart` after `/clear` share.
 //!   It is apart from the brief so that `/jot load <id>` can point a process at an older brief, and so that loading a brief once leaves the brief in place.
+//! - The recall is apart from the brief because it can be megabytes: every hook run reads every brief, and Claude searches the recall as a file.
 //! - The version warning remembers only that a session was told, so the warning shows once per session and not on every hook run.
 //!
 //! # Pid reuse
@@ -78,23 +94,24 @@
 //! # Lifecycle
 //!
 //! 1. `/jot` expands: `pending/<pid>` is written.
-//! 2. That turn stops: its `Stop` carries the same `prompt_id`, so `pending/<pid>` goes, and its `last_assistant_message` is written to `briefs/<id>` with `waiting/<pid>` pointing at it.
+//! 2. That turn stops: its `Stop` carries the same `prompt_id`, so `pending/<pid>` goes, and its `last_assistant_message` is written to `briefs/<id>` with `waiting/<pid>` pointing at it, and the conversation to `recall/<id>`.
 //!    The `Stop` of any other turn finds no pending turn, or one with another `prompt_id`; it removes `pending/<pid>` if there is one and saves nothing.
 //!    The `Stop` also removes `pending/<pid>` and saves nothing when the turn has expired, when the message is empty (and says so), or when no brief id is free (and says so).
 //!    A corrupt `pending/<pid>` is kept, with a message saying why, until a prune removes it.
-//! 3. `/clear` in the same process: the brief `waiting/<pid>` points at goes in as context, and `waiting/<pid>` goes; the brief stays.
+//! 3. `/clear` in the same process: the brief `waiting/<pid>` points at goes in as context, with the path of `recall/<id>` when there is one, and `waiting/<pid>` goes; the brief and the recall stay.
 //!    A `/clear` in a later process with the same pid finds another start time in `waiting/<pid>`: it loads nothing, and `waiting/<pid>` goes.
 //!
 //! # Expiry and pruning
 //!
-//! Every record expires 48 hours after its `created` time ([`EXPIRY`](crate::brief::EXPIRY)).
+//! Every record but the recall expires 48 hours after its `created` time ([`EXPIRY`](crate::brief::EXPIRY)); a recall goes with its brief.
 //! The plans read an expired record as absent, with three exceptions: `jot drop <id>` deletes a brief the store holds even when it is expired or corrupt, `Stop` removes an expired pending turn (without saving it) since no prune runs on `Stop`, and a new brief's id skips the ids of every stored brief, expired or corrupt ones too.
-//! A prune ([`Records::prune`]) removes every expired or corrupt record of all four kinds.
+//! A prune ([`Records::prune`]) removes every expired or corrupt record of the other four kinds, every recall whose brief is not live, and every recall a killed process left unfinished.
 //! Each record expires on its own clock: a brief a process waits on goes when the brief expires, whatever the pointer's age.
 //! A prune runs first on every `/jot` command, on every `/clear`, and on `jot ls`; in a hook its removals are the plan's first effects.
 //! It never runs on `Stop`, which fires after every turn, nor on `jot show` or `jot drop`.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use serde::Serialize;
@@ -102,6 +119,10 @@ use serde::de::DeserializeOwned;
 
 use crate::brief::{Brief, BriefId, StartTime, Turn, Waiting, is_expired};
 use crate::version::VersionWarning;
+
+/// How long after its last write an unfinished recall is taken for a leftover,
+/// in seconds. Writing one takes seconds.
+const UNFINISHED_IS_LEFT_AFTER: u64 = 60 * 60;
 
 /// The kinds of record a store keeps apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +135,8 @@ pub enum Kind {
     Pending,
     /// [`VersionWarning`]s.
     VersionWarning,
+    /// [`Recall`]s: plain text, not a [`Record`].
+    Recall,
 }
 
 /// A record type a store keeps.
@@ -197,6 +220,15 @@ pub enum Key {
     Pending(u32),
     /// The version warning last shown in this Claude Code process.
     VersionWarning(u32),
+    /// The recall of the brief with this id.
+    Recall(BriefId),
+    /// What process `pid` wrote of the recall of brief `id`.
+    UnfinishedRecall {
+        /// The brief.
+        id: BriefId,
+        /// The `jot` process that was writing.
+        pid: u32,
+    },
 }
 
 /// A change to a store, applied in plan order.
@@ -226,7 +258,20 @@ pub enum Effect {
         /// What it was warned about, and in which session.
         warning: VersionWarning,
     },
-    /// Delete a record; a missing one is no error.
+    /// Write the recall of a brief: what [`crate::recall::text`] makes of
+    /// the session's transcript, which is read when this is applied and not
+    /// before, as it can be tens of megabytes. When this fails, the effects
+    /// around it still apply and the user is told
+    /// ([`crate::recall::not_saved`]).
+    SaveRecall {
+        /// The brief, saved by an earlier effect.
+        id: BriefId,
+        /// The transcript of the session that wrote the brief.
+        transcript: PathBuf,
+    },
+    /// Delete a record; a missing one is no error. When a recall, finished
+    /// or not, cannot be deleted, the effects after it still apply and the
+    /// user is told ([`crate::recall::not_removed`]).
     Remove(Key),
     /// Delete the waiting pointer of Claude Code process `pid` only if, when
     /// applied, it still points at `brief`: re-read just before removal, so
@@ -250,6 +295,28 @@ pub struct Stored<R: Record> {
     pub record: Result<R, String>,
 }
 
+/// The recall of a brief, as a store lists it. The plans need only to know
+/// that it is there and where, never its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recall {
+    /// The brief it belongs to.
+    pub id: BriefId,
+    /// The full path of the file.
+    pub path: PathBuf,
+}
+
+/// A recall some process has begun to write and not finished: it is at it
+/// now, or was killed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedRecall {
+    /// The brief it belongs to.
+    pub id: BriefId,
+    /// The `jot` process that writes or wrote it.
+    pub pid: u32,
+    /// When it was last written to, in seconds since the Unix epoch.
+    pub written: u64,
+}
+
 /// Every record in a store. Everything expires within two days, so the
 /// caller reads them all and the plans pick what they need.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -262,17 +329,44 @@ pub struct Records {
     pub pending: Vec<Stored<Turn>>,
     /// The version warnings, by Claude Code pid.
     pub warned: Vec<Stored<VersionWarning>>,
+    /// The recalls. List them before the briefs: a recall is written after
+    /// its brief, so one listed first has its brief in a later listing, and
+    /// a prune does not take it for one whose brief is gone.
+    pub recalls: Vec<Recall>,
+    /// The recalls being written, or left by a killed process.
+    pub unfinished_recalls: Vec<UnfinishedRecall>,
+    /// Why the recalls could not be listed, in which case both lists of them
+    /// are empty. Everything but the recalls works without them.
+    pub recalls_unread: Option<String>,
 }
 
 impl Records {
     /// Removes every expired brief, waiting pointer, pending turn and version
-    /// warning, and any record that is corrupt. A brief another process is
-    /// waiting on stays until it expires itself.
+    /// warning, any record that is corrupt, every recall whose brief is
+    /// not live, and every unfinished recall nobody is writing any more. A brief another process is waiting on stays until it expires
+    /// itself.
     pub(crate) fn prune(&self, now: u64) -> Vec<Effect> {
         let mut effects = expired(&self.briefs, now);
         effects.extend(expired(&self.waiting, now));
         effects.extend(expired(&self.pending, now));
         effects.extend(expired(&self.warned, now));
+        effects.extend(
+            self.recalls
+                .iter()
+                .filter(|recall| self.live_brief(&recall.id, now).is_none())
+                .map(|recall| Effect::Remove(Key::Recall(recall.id.clone()))),
+        );
+        effects.extend(
+            self.unfinished_recalls
+                .iter()
+                .filter(|recall| now.saturating_sub(recall.written) >= UNFINISHED_IS_LEFT_AFTER)
+                .map(|recall| {
+                    Effect::Remove(Key::UnfinishedRecall {
+                        id: recall.id.clone(),
+                        pid: recall.pid,
+                    })
+                }),
+        );
         effects
     }
 
@@ -295,6 +389,11 @@ impl Records {
     /// prune removes every other.
     pub(crate) fn live_brief(&self, id: &BriefId, now: u64) -> Option<&Brief> {
         live(self.brief(id), now)
+    }
+
+    /// The recall of brief `id`, when the store has one.
+    pub(crate) fn recall(&self, id: &BriefId) -> Option<&Recall> {
+        self.recalls.iter().find(|recall| recall.id == *id)
     }
 
     /// The version warning last shown in `pid` when it is readable and
@@ -322,7 +421,7 @@ impl Records {
             .filter(|waiting| waiting.process_started == process_started)
     }
 
-    /// Deletes brief `id` and every live waiting pointer to it, so no
+    /// Deletes brief `id`, its recall and every live waiting pointer to it, so no
     /// `/clear` looks for a brief that is gone. `/jot drop` and
     /// `jot drop <id>` both drop a brief this way. An expired or corrupt
     /// pointer is already read as absent and is left to a prune. Each
@@ -340,7 +439,10 @@ impl Records {
                 brief: id.clone(),
             })
             .collect();
+        // Whether or not these records list one: it may have been written since.
+        effects.push(Effect::Remove(Key::Recall(id.clone())));
         // The brief goes last: if applying fails partway, the brief survives and the drop can be run again.
+        // A recall that cannot be deleted is no such failure; a prune tries it again.
         effects.push(Effect::Remove(Key::Brief(id.clone())));
         effects
     }
@@ -395,6 +497,8 @@ mod tests {
     const FRESH_ID: &str = "new123";
     const CORRUPT_ID: &str = "garbage";
     const CORRUPT: &str = "parsing garbage.json: EOF";
+    /// An id no brief has.
+    const GONE_ID: &str = "gone12";
 
     fn id(id: &str) -> BriefId {
         id.parse().unwrap()
@@ -412,6 +516,13 @@ mod tests {
                 created,
                 text: "text".to_owned(),
             }),
+        }
+    }
+
+    fn recall(id_text: &str) -> Recall {
+        Recall {
+            id: id(id_text),
+            path: PathBuf::from(format!("/store/recall/{id_text}.txt")),
         }
     }
 
@@ -474,6 +585,8 @@ mod tests {
                 },
             ],
             warned: vec![warned(PID, NOW), warned(OTHER_PID, fresh)],
+            recalls: [OLD_ID, FRESH_ID, CORRUPT_ID, GONE_ID].map(recall).to_vec(),
+            ..Records::default()
         };
         assert_eq!(
             records.prune(NOW + 48 * HOUR),
@@ -484,8 +597,11 @@ mod tests {
                 Effect::Remove(Key::Pending(OTHER_PID)),
                 Effect::Remove(Key::Pending(corrupt_pending_pid)),
                 Effect::Remove(Key::VersionWarning(PID)),
+                Effect::Remove(Key::Recall(id(OLD_ID))),
+                Effect::Remove(Key::Recall(id(CORRUPT_ID))),
+                Effect::Remove(Key::Recall(id(GONE_ID))),
             ],
-            "fresh records stay"
+            "fresh records stay, and the recall of a fresh brief"
         );
     }
 

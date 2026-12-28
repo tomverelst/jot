@@ -15,7 +15,7 @@
 //! When this process's start time cannot be read, no pointer can be proven to be its own: `/clear` loads nothing, the `Stop` saves the brief without pointing `/clear` at it, `/jot load` sets nothing and `/jot drop` drops nothing, and each says why.
 //! A plan can end with the warning that the binary and the plugin differ (see [`crate::version`]).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use jot_claude_hooks::{
     Event, Expansion, Output, SESSION_START, SessionSource, USER_PROMPT_EXPANSION,
@@ -23,6 +23,7 @@ use jot_claude_hooks::{
 
 use crate::brief::{Brief, BriefId, StartTime, Turn, Waiting, is_expired};
 use crate::level::Level;
+use crate::recall;
 use crate::record::{Effect, Key, Records};
 use crate::request::{COMMAND_NAMES, Request, brief_instructions};
 use crate::version::warn_once;
@@ -35,6 +36,9 @@ const NO_PROMPT_ID: &str = "jot: this Claude Code sends no prompt_id with /jot, 
 /// earlier process with the same pid left.
 const UNKNOWN_START: &str = "jot could not read when this Claude Code process started, so it \
      cannot tell this process from an earlier one with the same pid";
+
+/// Why a brief has no recall when the `Stop` has no `transcript_path`.
+const NO_TRANSCRIPT: &str = "this Claude Code does not say where the transcript is";
 
 /// What an event asks `jot` to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +84,8 @@ pub enum Intent {
         session_id: String,
         /// The turn's final assistant message.
         message: Option<String>,
+        /// The session's transcript, for the brief's recall.
+        transcript: Option<PathBuf>,
     },
     /// `/clear`: load the waiting brief into the fresh session.
     LoadAfterClear {
@@ -117,6 +123,21 @@ pub struct Plan {
     pub output: Option<Output>,
 }
 
+impl Plan {
+    /// What to print once the effects are applied: the output, and after its
+    /// message `notice`, what went wrong that the rest of the plan did not
+    /// need.
+    #[must_use]
+    pub fn output_with(self, notice: Option<String>) -> Option<Output> {
+        let Some(notice) = notice else {
+            return self.output;
+        };
+        let mut output = self.output.unwrap_or_default();
+        output.add_message(&notice);
+        Some(output)
+    }
+}
+
 impl Intent {
     /// What the event asks for.
     #[must_use]
@@ -127,6 +148,7 @@ impl Intent {
                 prompt_id: stop.prompt_id,
                 session_id: stop.session_id,
                 message: stop.last_assistant_message,
+                transcript: stop.transcript_path,
             },
             Event::SessionStart(start) if start.source == SessionSource::Clear => {
                 Self::LoadAfterClear {
@@ -186,9 +208,19 @@ impl Intent {
         };
         let plan = self.plan_after_prune(records, inputs);
         effects.extend(plan.effects);
+        // Not at every `Stop`: one that saves a brief says why it has no recall.
+        let notice = records
+            .recalls_unread
+            .as_deref()
+            .filter(|_| self.prunes())
+            .map(recall::not_listed);
         let plan = Plan {
             effects,
-            output: plan.output,
+            output: Plan {
+                effects: Vec::new(),
+                output: plan.output,
+            }
+            .output_with(notice),
         };
         warn_once(plan, records, self.session_id(), inputs)
     }
@@ -248,11 +280,13 @@ impl Intent {
                 prompt_id,
                 session_id,
                 message,
+                transcript,
             } => finish(
                 records,
                 prompt_id.as_deref(),
                 session_id,
                 message.as_deref(),
+                transcript.as_deref(),
                 inputs,
             ),
             Self::LoadAfterClear { .. } => load_after_clear(records, inputs),
@@ -400,6 +434,7 @@ fn finish(
     prompt_id: Option<&str>,
     session_id: &str,
     message: Option<&str>,
+    transcript: Option<&Path>,
     inputs: Inputs<'_>,
 ) -> Plan {
     let Inputs {
@@ -453,44 +488,51 @@ fn finish(
         created: now,
         text: text.to_owned(),
     };
-    let Some(process_started) = process_started else {
-        return Plan {
-            // A pointer this pid had goes: it points at an older brief, or
-            // an earlier process's, which a later `/clear` must not load.
-            effects: vec![
-                finish_turn,
-                Effect::SaveBrief(brief),
-                Effect::Remove(Key::Waiting(pid)),
-            ],
-            output: Some(Output::message(format!(
-                "jot: saved brief {id}, but /clear will not load it: {UNKNOWN_START}. \
-                 `jot show {id}` prints it."
-            ))),
-        };
+    let mut effects = vec![finish_turn, Effect::SaveBrief(brief)];
+    let mut message = if let Some(process_started) = process_started {
+        effects.push(Effect::SetWaiting {
+            pid,
+            waiting: Waiting {
+                id: id.clone(),
+                process_started,
+                created: now,
+            },
+        });
+        format!(
+            "jot: saved brief {id}. /clear to continue from it in a fresh session, or /jot drop \
+             to discard it."
+        )
+    } else {
+        // A pointer this pid had goes: it points at an older brief, or an
+        // earlier process's, which a later `/clear` must not load.
+        effects.push(Effect::Remove(Key::Waiting(pid)));
+        format!(
+            "jot: saved brief {id}, but /clear will not load it: {UNKNOWN_START}. \
+             `jot show {id}` prints it."
+        )
     };
-    let output = Output::message(format!(
-        "jot: saved brief {id}. /clear to continue from it in a fresh session, or /jot drop \
-         to discard it."
-    ));
-    let waiting = Waiting {
-        id,
-        process_started,
-        created: now,
-    };
+    // Last: the slowest, and the one the user can do without.
+    if let Some(transcript) = transcript {
+        effects.push(Effect::SaveRecall {
+            id,
+            transcript: transcript.to_owned(),
+        });
+    } else {
+        message.push('\n');
+        message.push_str(&recall::not_saved(&NO_TRANSCRIPT));
+    }
     Plan {
-        effects: vec![
-            finish_turn,
-            Effect::SaveBrief(brief),
-            Effect::SetWaiting { pid, waiting },
-        ],
-        output: Some(output),
+        effects,
+        output: Some(Output::message(message)),
     }
 }
 
 /// `/clear`: the waiting pointer goes, so one `/clear` loads the brief once;
-/// the brief itself stays for `jot ls`. A pointer an earlier process with
-/// the same pid left goes too, unloaded; when this process's start time is
-/// unknown, so does any pointer, and the user is told.
+/// the brief itself stays for `jot ls`. The fresh session is told where the
+/// brief's recall is, when there is one, ahead of the brief: Claude Code
+/// shows only the start of a context that is too long. A pointer an earlier
+/// process with the same pid left goes too, unloaded; when this process's
+/// start time is unknown, so does any pointer, and the user is told.
 fn load_after_clear(records: &Records, inputs: Inputs<'_>) -> Plan {
     let Inputs { pid, now, .. } = inputs;
     if records.live_waiting(pid, now).is_none() {
@@ -517,11 +559,15 @@ fn load_after_clear(records: &Records, inputs: Inputs<'_>) -> Plan {
         }
     };
     let output = records.live_brief(&waiting.id, now).map(|brief| {
+        let recall = records
+            .recall(&brief.id)
+            .map(|recall| format!("{}\n\n", recall::pointer(&recall.path)))
+            .unwrap_or_default();
         let context = format!(
             "This session continues work from the session the user just cleared, which ran \
              in {folder}. Its handoff brief follows (jot brief {id}, {level}, written {age} \
              ago). Take it as your starting point: check the state it describes before you \
-             rely on it, then carry on from its next steps.\n\n{text}",
+             rely on it, then carry on from its next steps.\n\n{recall}{text}",
             folder = brief.worktree.display(),
             id = brief.id,
             level = brief.level,
@@ -545,12 +591,14 @@ mod tests {
 
     use super::*;
     use crate::brief::EXPIRY;
-    use crate::record::Stored;
+    use crate::record::{Recall, Stored};
 
     const CWD: &str = "/home/user/project";
     const PROMPT_ID: &str = "5040fff0-ae2c-4e21-a7dc-d1140ff1bfc9";
     const SESSION: &str = "bb9ea4b7-b092-4c84-8211-f5f4c83e378e";
     const COMMAND: &str = "jot:jot";
+    /// The transcript of `SESSION`.
+    const TRANSCRIPT: &str = "/home/user/.claude/projects/project/session.jsonl";
     const BRIEF_TEXT: &str = "BRIEF mid keep the exact error";
     const PID: u32 = 4242;
     const OTHER_PID: u32 = 4343;
@@ -581,6 +629,7 @@ mod tests {
             session_id: SESSION.to_owned(),
             prompt_id: Some(PROMPT_ID.to_owned()),
             last_assistant_message: Some(BRIEF_TEXT.to_owned()),
+            transcript_path: Some(PathBuf::from(TRANSCRIPT)),
         }
     }
 
@@ -598,6 +647,14 @@ mod tests {
     /// The id a brief saved by `inputs()` in an empty store gets.
     fn new_id() -> BriefId {
         BriefId::candidates(NOW, NANOS, PID).next().unwrap()
+    }
+
+    /// Writes the recall of the brief `inputs()` saves.
+    fn save_recall() -> Effect {
+        Effect::SaveRecall {
+            id: new_id(),
+            transcript: PathBuf::from(TRANSCRIPT),
+        }
     }
 
     fn context(output: &Output) -> &str {
@@ -774,6 +831,7 @@ mod tests {
                         created: NOW
                     }
                 },
+                save_recall(),
             ]
         );
         let message = plan.output.unwrap().system_message.unwrap();
@@ -781,6 +839,48 @@ mod tests {
             message.starts_with(&format!("jot: saved brief {}.", new_id())),
             "{message}"
         );
+    }
+
+    #[test]
+    fn stop_without_a_transcript_saves_the_brief_and_says_there_is_no_recall() {
+        let no_transcript = Stop {
+            transcript_path: None,
+            ..stop()
+        };
+        let plan = Intent::from_event(Event::Stop(no_transcript)).plan(&pending(turn()), inputs());
+        assert!(
+            matches!(
+                plan.effects.as_slice(),
+                [
+                    Effect::Remove(_),
+                    Effect::SaveBrief(_),
+                    Effect::SetWaiting { .. }
+                ]
+            ),
+            "{:?}",
+            plan.effects
+        );
+        let message = plan.output.unwrap().system_message.unwrap();
+        assert!(message.contains("saved brief"), "{message}");
+        assert!(message.ends_with(NO_TRANSCRIPT), "{message}");
+    }
+
+    #[test]
+    fn a_notice_follows_the_outputs_message() {
+        let notice = || Some("notice".to_owned());
+        let plan = |output| Plan {
+            effects: Vec::new(),
+            output,
+        };
+        assert_eq!(
+            plan(Some(Output::message("saved"))).output_with(notice()),
+            Some(Output::message("saved\nnotice"))
+        );
+        assert_eq!(
+            plan(None).output_with(notice()),
+            Some(Output::message("notice"))
+        );
+        assert_eq!(plan(None).output_with(None), None);
     }
 
     #[test]
@@ -949,6 +1049,33 @@ mod tests {
     }
 
     #[test]
+    fn clear_names_the_recall_of_the_brief_ahead_of_its_text() {
+        let path = PathBuf::from(format!("/store/recall/{OLDER_BRIEF_ID}.txt"));
+        let mut records = waiting_on(waiting(OLDER_BRIEF_ID), vec![brief(OLDER_BRIEF_ID, NOW)]);
+        records.recalls = vec![Recall {
+            id: id(OLDER_BRIEF_ID),
+            path: path.clone(),
+        }];
+        let plan = Intent::from_event(clear()).plan(&records, inputs());
+        assert_eq!(
+            plan.effects,
+            [Effect::Remove(Key::Waiting(PID))],
+            "the recall stays with its brief"
+        );
+        let output = plan.output.unwrap();
+        let with_recall = context(&output);
+        assert!(
+            with_recall.ends_with(&format!("{}\n\n{BRIEF_TEXT}", recall::pointer(&path))),
+            "{with_recall}"
+        );
+
+        records.recalls.clear();
+        let output = Intent::from_event(clear()).plan(&records, inputs()).output;
+        let without = context(output.as_ref().unwrap());
+        assert!(!without.contains("conversation behind"), "{without}");
+    }
+
+    #[test]
     fn clear_skips_and_removes_a_pointer_an_earlier_process_with_the_pid_left() {
         let records = waiting_on(
             earlier_process_waiting(OLDER_BRIEF_ID),
@@ -1002,6 +1129,7 @@ mod tests {
                 Effect::Remove(Key::Pending(PID)),
                 Effect::SaveBrief(saved),
                 Effect::Remove(Key::Waiting(PID)),
+                save_recall(),
             ],
             "no pointer to the new brief, and none left to the older one"
         );
@@ -1121,6 +1249,7 @@ mod tests {
             plan.effects,
             [
                 remove_if_points_at(PID),
+                Effect::Remove(Key::Recall(id(OLDER_BRIEF_ID))),
                 Effect::Remove(Key::Brief(id(OLDER_BRIEF_ID))),
             ]
         );
@@ -1157,6 +1286,7 @@ mod tests {
                 Effect::Remove(Key::Waiting(expired_pid)),
                 remove_if_points_at(PID),
                 remove_if_points_at(OTHER_PID),
+                Effect::Remove(Key::Recall(id(OLDER_BRIEF_ID))),
                 Effect::Remove(Key::Brief(id(OLDER_BRIEF_ID))),
             ],
             "the prune removes the expired pointer once, the drop the live ones"
