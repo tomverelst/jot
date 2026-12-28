@@ -15,7 +15,8 @@
 //! `origin.kind` is `human`, or there is no `origin` and the text is a slash
 //! command in the tags Claude Code wraps one in, which is how it writes the
 //! commands it runs itself, such as `/clear`. Any other `user` line is left
-//! out, whatever it holds.
+//! out, whatever it holds. A slash command reads as it was typed, without the
+//! tags; a typed prompt that holds such tags and more is kept whole.
 //!
 //! It holds what the user typed and what the assistant wrote in the main
 //! conversation, and one line per tool call. Left out are tool results,
@@ -242,16 +243,17 @@ impl Line {
             return None;
         }
         let content = self.message.as_ref()?.content.as_ref()?;
-        let is_command = || {
-            let Content::Text(text) = content else {
-                return false;
-            };
-            self.origin.is_none() && typed_command(text).is_some()
-        };
-        if is_from_user(self.origin.as_ref()) || is_command() {
-            content.prompt()
-        } else {
-            None
+        if is_from_user(self.origin.as_ref()) {
+            return content.prompt();
+        }
+        match content {
+            // Only the command: nothing marks the rest as typed.
+            Content::Text(text) if self.origin.is_none() => {
+                let mut body = String::new();
+                push_lines(&mut body, &typed_command(text)?);
+                (!body.is_empty()).then_some(body)
+            }
+            Content::Text(_) | Content::Blocks(_) => None,
         }
     }
 
@@ -322,29 +324,52 @@ impl Message {
     }
 }
 
-/// Add a prompt to `body`; a slash command as it was typed.
+/// Add a prompt to `body`; one that is a slash command and nothing else as it
+/// was typed.
 fn push_prompt(body: &mut String, text: &str) {
     match typed_command(text) {
-        Some(command) => push_lines(body, &command),
-        None => push_lines(body, text),
+        Some(command) if is_only_a_command(text) => push_lines(body, &command),
+        _ => push_lines(body, text),
     }
 }
 
-/// The slash command in the tags Claude Code wraps it in, as typed.
+/// The tags Claude Code wraps a slash command in, each with its closing one.
+const COMMAND_NAME: (&str, &str) = ("<command-name>", "</command-name>");
+const COMMAND_MESSAGE: (&str, &str) = ("<command-message>", "</command-message>");
+const COMMAND_ARGS: (&str, &str) = ("<command-args>", "</command-args>");
+
+/// The slash command in the tags Claude Code wraps it in, as typed, when
+/// `text` starts with one, whatever follows it.
 fn typed_command(text: &str) -> Option<String> {
     let text = text.trim_start();
-    if !text.starts_with("<command-name>") && !text.starts_with("<command-message>") {
+    if !text.starts_with(COMMAND_NAME.0) && !text.starts_with(COMMAND_MESSAGE.0) {
         return None;
     }
-    let name = between(text, "<command-name>", "</command-name>")?;
-    let args = between(text, "<command-args>", "</command-args>").unwrap_or_default();
+    let (_, name, _) = split_at_tag(text, COMMAND_NAME)?;
+    let args = split_at_tag(text, COMMAND_ARGS).map_or("", |(_, args, _)| args);
     Some(format!("{name} {args}").trim_end().to_owned())
 }
 
-fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
-    let (_, rest) = text.split_once(open)?;
-    let (inside, _) = rest.split_once(close)?;
-    Some(inside)
+/// Whether `text` holds nothing but one slash command in its tags.
+fn is_only_a_command(text: &str) -> bool {
+    let mut rest = text.to_owned();
+    // The arguments first: the user typed them, so they may hold a tag too.
+    for tag in [COMMAND_ARGS, COMMAND_NAME, COMMAND_MESSAGE] {
+        if let Some((before, _, after)) = split_at_tag(&rest, tag) {
+            rest = format!("{before}{after}");
+        }
+    }
+    rest.trim().is_empty()
+}
+
+/// What is before, inside and after the first such tag in `text`.
+fn split_at_tag<'a>(
+    text: &'a str,
+    (open, close): (&str, &str),
+) -> Option<(&'a str, &'a str, &'a str)> {
+    let (before, rest) = text.split_once(open)?;
+    let (inside, after) = rest.split_once(close)?;
+    Some((before, inside, after))
 }
 
 /// A tool call on one line: the tool's name and, for the tools below, the
@@ -604,6 +629,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_prompt_that_starts_with_a_command_in_its_tags_is_kept_whole() {
+        for prompt in [
+            "<command-name>/jot</command-name> shows up here, why?",
+            "<command-name>/jot</command-name>\n<command-args>light</command-args>\nWhat is this?",
+            "<command-message>jot</command-message> and <command-name>/jot</command-name>",
+            "<command-name>/jot</command-name>\n<command-name>/clear</command-name>",
+            // Arguments that hold the closing tag themselves.
+            "<command-name>/jot</command-name>\n<command-args>why </command-args> here?</command-args>",
+        ] {
+            let whole = format!("=== user {TIME} ===\n{prompt}\n");
+            let blocks = json!([{"type": "text", "text": prompt}]);
+            for line in [user(prompt), user(blocks), queued(HUMAN, prompt)] {
+                assert_eq!(text_of(&[line]).unwrap(), whole);
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_command_is_kept_of_a_line_not_marked_as_typed() {
+        let text = format!("<command-name>/clear</command-name>\n{SECRET}");
+        assert_eq!(
+            text_of(&[unmarked(text)]).unwrap(),
+            format!("=== user {TIME} ===\n/clear\n")
+        );
     }
 
     #[test]
