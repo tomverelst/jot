@@ -5,7 +5,7 @@
 //! pending/<pid>.json  Kind::Pending, by Claude Code pid
 //! waiting/<pid>.json  Kind::Waiting, by Claude Code pid
 //! warned/<pid>.json   Kind::VersionWarning, by Claude Code pid
-//! recall/<id>.txt     Kind::Recall, by brief id; private to the user
+//! recall/<id>.txt     Kind::Recall, by brief id
 //! recall/<id>.tmp-<pid>  one being written by process <pid>, or left when it was killed
 //! ```
 //!
@@ -14,6 +14,9 @@
 //! This is the file adapter only. It lists, writes and removes the records
 //! `jot_proto` defines, by their kind and id; what has expired, what a
 //! corrupt record means and which ids are valid are `jot_proto`'s calls.
+//! The records are their user's only: each is written with mode 0600, and the
+//! folders are created with mode 0700; see [`Store::write`] for those that
+//! were there already.
 //! Every write goes to a temporary file first and is renamed into place, so
 //! a reader never sees half a record; [`replace_file`] does that for any
 //! file, such as Claude Code's settings for `jot install`.
@@ -35,7 +38,8 @@ const EXTENSION: &str = "json";
 /// The extension of a recall, which is plain text.
 const RECALL_EXTENSION: &str = "txt";
 
-/// The mode of the folder of recalls: a conversation is its user's only.
+/// The mode of the folders the store creates: what a session was about is its
+/// user's only.
 const PRIVATE_FOLDER: u32 = 0o700;
 
 /// The bits of a folder's mode that let anyone but its owner in.
@@ -44,7 +48,7 @@ const OPEN_TO_OTHERS: u32 = 0o077;
 /// The extension of a temporary file, ahead of the pid that writes it.
 const TEMPORARY: &str = "tmp-";
 
-/// The mode of a recall.
+/// The mode of every record.
 const PRIVATE_FILE: u32 = 0o600;
 
 /// The records under one root folder.
@@ -85,13 +89,25 @@ impl Store {
         Ok(records)
     }
 
-    /// Write the record under this id, replacing any there.
+    /// Write the record under this id, replacing any there, readable by the
+    /// user only from the moment the file exists.
+    ///
+    /// Its folder, and the root when that is missing, are created private. A
+    /// folder of records that others can open is closed to them, unless it is
+    /// a symlink: what that leads to need not be `jot`'s. When it cannot be
+    /// closed the record is written all the same, as the file is private by
+    /// itself. A root that exists keeps its mode, since `$JOT_DIR` may name a
+    /// folder the user shares.
     ///
     /// # Errors
     ///
     /// When the folder or the file cannot be written.
     pub fn write<R: Record>(&self, id: &R::Id, record: &R) -> Result<()> {
-        write_json(&self.path::<R>(id), record)
+        let text = serde_json::to_string_pretty(record)?;
+        let dir = self.create_folder(R::KIND)?;
+        // Best effort: it must not cost the user the record.
+        close_to_others(&dir).ok();
+        replace(&self.path::<R>(id), &text, &Access::Private)
     }
 
     /// Delete the record with this id. Returns whether it existed.
@@ -192,26 +208,11 @@ impl Store {
     /// When the folder or the file cannot be written, or `recall` is not a
     /// folder but a symlink, say, which is never followed.
     pub fn write_recall(&self, id: &BriefId, text: &str) -> Result<()> {
-        fs::create_dir_all(&self.root)
-            .with_context(|| format!("creating {}", self.root.display()))?;
-        let dir = folder(&self.root, Kind::Recall);
-        match DirBuilder::new().mode(PRIVATE_FOLDER).create(&dir) {
-            Err(err) if err.kind() != ErrorKind::AlreadyExists => {
-                return Err(err).with_context(|| format!("creating {}", dir.display()));
-            }
-            _ => {}
-        }
+        // Something else in its place is an error; a missing one is not.
         recall_folder(&self.root)?;
-        let mode = fs::symlink_metadata(&dir)
-            .with_context(|| format!("reading {}", dir.display()))?
-            .permissions()
-            .mode();
-        if mode & OPEN_TO_OTHERS != 0 {
-            fs::set_permissions(&dir, Permissions::from_mode(PRIVATE_FOLDER))
-                .with_context(|| format!("closing {} to other users", dir.display()))?;
-        }
-        let private = Permissions::from_mode(PRIVATE_FILE);
-        replace(&self.recall_path(id), text, Some(private))
+        let dir = self.create_folder(Kind::Recall)?;
+        close_to_others(&dir)?;
+        replace(&self.recall_path(id), text, &Access::Private)
     }
 
     /// Delete the recall of brief `id`. Returns whether it existed.
@@ -254,6 +255,18 @@ impl Store {
         Ok(folder(&root, Kind::Recall))
     }
 
+    /// The folder of the records of this kind, created when it is missing.
+    /// It and the root are created private, the root's parents as usual.
+    fn create_folder(&self, kind: Kind) -> Result<PathBuf> {
+        if let Some(parent) = self.root.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let dir = folder(&self.root, kind);
+        create_private_folder(&self.root)?;
+        create_private_folder(&dir)?;
+        Ok(dir)
+    }
+
     fn path<R: Record>(&self, id: &R::Id) -> PathBuf {
         folder(&self.root, R::KIND).join(format!("{id}.{EXTENSION}"))
     }
@@ -272,6 +285,29 @@ fn folder(root: &Path, kind: Kind) -> PathBuf {
         Kind::VersionWarning => "warned",
         Kind::Recall => "recall",
     })
+}
+
+/// Create `dir`, open to its owner only, unless it is a folder already or a
+/// symlink to one.
+fn create_private_folder(dir: &Path) -> Result<()> {
+    match DirBuilder::new().mode(PRIVATE_FOLDER).create(dir) {
+        Err(err) if !dir.is_dir() => {
+            Err(err).with_context(|| format!("creating {}", dir.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Take away what the mode of `dir` allows anyone but its owner. A symlink is
+/// not followed.
+fn close_to_others(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
+    let mode = meta.permissions().mode();
+    if meta.is_dir() && mode & OPEN_TO_OTHERS != 0 {
+        fs::set_permissions(dir, Permissions::from_mode(mode & !OPEN_TO_OTHERS))
+            .with_context(|| format!("closing {} to other users", dir.display()))?;
+    }
+    Ok(())
 }
 
 /// The folder of recalls under `root`, or `None` when there is none yet.
@@ -381,13 +417,14 @@ fn read_json<R: Record>(path: &Path) -> Result<Option<R>> {
         .with_context(|| format!("parsing {}", path.display()))
 }
 
-/// Write `record` to `path`, creating its folder.
-fn write_json<R: Record>(path: &Path, record: &R) -> Result<()> {
-    let dir = path
-        .parent()
-        .with_context(|| format!("{} has no parent directory", path.display()))?;
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    replace_file(path, &serde_json::to_string_pretty(record)?)
+/// Who may use a file that is written.
+enum Access {
+    /// Its owner only.
+    Private,
+    /// Whoever these permissions let.
+    Exactly(Permissions),
+    /// Whoever the umask lets.
+    Default,
 }
 
 /// Replace the file at `path` with `text` all at once: write a sibling
@@ -410,19 +447,19 @@ pub fn replace_file(path: &Path, text: &str) -> Result<()> {
             .with_context(|| format!("following the symlink {}", path.display()))?,
         _ => path.to_owned(),
     };
-    let permissions = match fs::metadata(&target) {
-        Ok(meta) => Some(meta.permissions()),
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
+    let access = match fs::metadata(&target) {
+        Ok(meta) => Access::Exactly(meta.permissions()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Access::Default,
         Err(err) => return Err(err).with_context(|| format!("reading {}", target.display())),
     };
-    replace(&target, text, permissions)
+    replace(&target, text, &access)
 }
 
 /// Replace `target`, not a symlink, with `text`, as [`replace_file`]
-/// describes, with `permissions`, or the default ones.
-fn replace(target: &Path, text: &str, permissions: Option<Permissions>) -> Result<()> {
+/// describes, but with this access.
+fn replace(target: &Path, text: &str, access: &Access) -> Result<()> {
     let tmp = temporary(target, std::process::id());
-    let replaced = write_new(&tmp, text, permissions).and_then(|()| {
+    let replaced = write_new(&tmp, text, access).and_then(|()| {
         fs::rename(&tmp, target).with_context(|| format!("writing {}", target.display()))
     });
     if replaced.is_err() {
@@ -445,22 +482,27 @@ fn sync_folder_of(path: &Path) {
     }
 }
 
-/// Create `path`, which must not exist, with `permissions` as far as the
-/// umask allows, or the default ones, before any byte is written.
-fn create_with(path: &Path, permissions: Option<&Permissions>) -> Result<fs::File> {
+/// Create `path`, which must not exist, with this access, as far as the umask
+/// allows, before any byte is written.
+fn create_with(path: &Path, access: &Access) -> Result<fs::File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    if let Some(permissions) = permissions {
-        options.mode(permissions.mode());
+    match access {
+        Access::Private => {
+            options.mode(PRIVATE_FILE);
+        }
+        Access::Exactly(permissions) => {
+            options.mode(permissions.mode());
+        }
+        Access::Default => {}
     }
     options
         .open(path)
         .with_context(|| format!("creating {}", path.display()))
 }
 
-/// Create `path` afresh with `text`, with `permissions` from the start when
-/// given, else the default ones.
-fn write_new(path: &Path, text: &str, permissions: Option<Permissions>) -> Result<()> {
+/// Create `path` afresh with `text`, with this access from the start.
+fn write_new(path: &Path, text: &str, access: &Access) -> Result<()> {
     // A leftover from an earlier run with the same pid.
     match fs::remove_file(path) {
         Err(err) if err.kind() != ErrorKind::NotFound => {
@@ -468,12 +510,14 @@ fn write_new(path: &Path, text: &str, permissions: Option<Permissions>) -> Resul
         }
         _ => {}
     }
-    let mut file = create_with(path, permissions.as_ref())?;
+    let mut file = create_with(path, access)?;
     file.write_all(text.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
-    // The umask narrowed the mode `open` set; this puts back the original.
-    if let Some(permissions) = permissions {
-        file.set_permissions(permissions)
+    // The umask narrowed the mode `open` set; this puts back the original. A
+    // private file needs none of that, and is not lost where modes cannot be
+    // set.
+    if let Access::Exactly(permissions) = access {
+        file.set_permissions(permissions.clone())
             .with_context(|| format!("setting the permissions of {}", path.display()))?;
     }
     // On disk before the rename, so a power loss leaves the old text or the
@@ -607,6 +651,71 @@ mod tests {
         ] {
             assert!(dir.path().join(&file).is_file(), "{file}");
         }
+    }
+
+    /// A folder, and a file, that every user can read.
+    const OPEN_FOLDER: u32 = 0o755;
+    const OPEN_FILE: u32 = 0o644;
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & PERMISSION_BITS
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn records_and_the_folders_created_for_them_are_private() {
+        let (dir, _) = store();
+        let parent = dir.path().join("parent");
+        let root = parent.join("jot");
+        let store = Store::new(&root);
+        store.write(&id(BRIEF_ID), &brief(BRIEF_ID)).unwrap();
+        store.write(&PID, &waiting()).unwrap();
+        store.write(&PID, &turn()).unwrap();
+        for folder in ["", "briefs", "waiting", "pending"] {
+            assert_eq!(mode(&root.join(folder)), PRIVATE_FOLDER, "{folder}");
+        }
+        for file in [
+            format!("briefs/{BRIEF_ID}.json"),
+            format!("waiting/{PID}.json"),
+            format!("pending/{PID}.json"),
+        ] {
+            assert_eq!(mode(&root.join(&file)), PRIVATE_FILE, "{file}");
+        }
+        let usual = dir.path().join("usual");
+        fs::create_dir(&usual).unwrap();
+        assert_eq!(mode(&parent), mode(&usual), "a parent of the root");
+    }
+
+    #[test]
+    fn a_write_closes_what_is_open_to_others_but_not_the_root() {
+        let (dir, store) = store();
+        store.write(&PID, &waiting()).unwrap();
+        let folder = dir.path().join("waiting");
+        let file = folder.join(format!("{PID}.json"));
+        set_mode(dir.path(), OPEN_FOLDER);
+        set_mode(&folder, OPEN_FOLDER);
+        set_mode(&file, OPEN_FILE);
+        store.write(&PID, &waiting()).unwrap();
+        assert_eq!(mode(&file), PRIVATE_FILE);
+        assert_eq!(mode(&folder), PRIVATE_FOLDER);
+        assert_eq!(mode(dir.path()), OPEN_FOLDER);
+    }
+
+    #[test]
+    fn a_symlinked_folder_of_records_is_used_and_keeps_its_mode() {
+        let (dir, store) = store();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        set_mode(&elsewhere, OPEN_FOLDER);
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join("briefs")).unwrap();
+        store.write(&id(BRIEF_ID), &brief(BRIEF_ID)).unwrap();
+        assert_eq!(listed::<Brief>(&store).len(), 1);
+        assert_eq!(mode(&elsewhere), OPEN_FOLDER);
+        let file = elsewhere.join(format!("{BRIEF_ID}.json"));
+        assert_eq!(mode(&file), PRIVATE_FILE);
     }
 
     #[test]
@@ -749,12 +858,9 @@ mod tests {
     fn a_recall_and_its_folder_are_private() {
         let (dir, store) = store();
         store.write_recall(&id(BRIEF_ID), RECALL_TEXT).unwrap();
-        let mode = |path: &str| {
-            let meta = fs::metadata(dir.path().join(path)).unwrap();
-            meta.permissions().mode() & PERMISSION_BITS
-        };
-        assert_eq!(mode("recall"), PRIVATE_FOLDER);
-        assert_eq!(mode(&format!("recall/{BRIEF_ID}.txt")), PRIVATE_FILE);
+        let recall = dir.path().join("recall");
+        assert_eq!(mode(&recall), PRIVATE_FOLDER);
+        assert_eq!(mode(&recall.join(format!("{BRIEF_ID}.txt"))), PRIVATE_FILE);
     }
 
     #[test]
@@ -833,23 +939,26 @@ mod tests {
     fn replace_file_keeps_the_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        fs::write(&path, OLD_TEXT).unwrap();
-        fs::set_permissions(&path, Permissions::from_mode(OWNER_ONLY)).unwrap();
-        replace_file(&path, NEW_TEXT).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), NEW_TEXT);
-        let mode = fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & PERMISSION_BITS, OWNER_ONLY);
+        for kept in [OWNER_ONLY, OPEN_FILE] {
+            fs::write(&path, OLD_TEXT).unwrap();
+            set_mode(&path, kept);
+            replace_file(&path, NEW_TEXT).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), NEW_TEXT);
+            assert_eq!(mode(&path), kept);
+        }
     }
 
     #[test]
     fn a_private_files_temporary_copy_is_private_before_it_holds_text() {
         let dir = tempfile::tempdir().unwrap();
         let tmp = dir.path().join("settings.tmp-1");
-        let owner_only = Permissions::from_mode(OWNER_ONLY);
-        let _file = create_with(&tmp, Some(&owner_only)).unwrap();
-        let meta = fs::metadata(&tmp).unwrap();
-        assert_eq!(meta.len(), 0);
-        assert_eq!(meta.permissions().mode() & PERMISSION_BITS, OWNER_ONLY);
+        let owner_only = Access::Exactly(Permissions::from_mode(OWNER_ONLY));
+        for access in [Access::Private, owner_only] {
+            let _file = create_with(&tmp, &access).unwrap();
+            assert_eq!(fs::metadata(&tmp).unwrap().len(), 0);
+            assert_eq!(mode(&tmp), OWNER_ONLY);
+            fs::remove_file(&tmp).unwrap();
+        }
     }
 
     #[test]
