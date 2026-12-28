@@ -19,6 +19,10 @@
 //! Only the waiting pointer needs to tell the two apart, and it holds the start time of the process that set it ([`StartTime`]); see [Pid reuse](#pid-reuse).
 //! The worktree is a field on the brief and the turn, not part of any key; `jot ls` filters briefs by it.
 //!
+//! Every record is readable by its owner only, from the moment its file exists, and so are the folders `jot` creates for them, the store's root included.
+//! A folder of records that was there with a wider mode is closed to others at the next write into it, unless it is a symlink; when that fails, the record is written all the same.
+//! A root that was there keeps its mode, as `$JOT_DIR` may name a folder shared on purpose; its parents always do.
+//!
 //! ## `briefs/<id>`
 //!
 //! - Written by the `Stop` of the `/jot` turn, from its `last_assistant_message`, under the first free id of [`BriefId::candidates`].
@@ -57,7 +61,7 @@
 //!
 //! - Written by the `Stop` that saves brief `<id>`, after the brief and the pointer ([`Effect::SaveRecall`]), from the end of the session's transcript.
 //!   When that fails, or the `Stop` names no transcript, the brief and the pointer stand and the user is told why there is no recall.
-//!   The folder is readable by its owner only, also when it was there with a wider mode, and so is each file from the moment it exists.
+//!   Unlike the other records, it is not written when its folder cannot be closed to others.
 //!   It is written as `recall/<id>.tmp-<pid>` first; a process killed while writing leaves that file ([`UnfinishedRecall`]).
 //! - Read by Claude in the session after `/clear`, never by `jot`: a plan only knows whether a recall is there and its path, and the `/clear` that loads the brief passes that path on.
 //! - Deleted with its brief: by both drops, and by a prune when its brief is missing, expired or corrupt.

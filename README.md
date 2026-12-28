@@ -153,6 +153,8 @@ Briefs are kept in `jot` inside Claude Code's configuration folder (`~/.claude/j
 A `/clear` only loads a brief written in the same running Claude Code: `jot` tells it apart by its pid and when it started, so a later Claude Code that gets the same pid loads nothing.
 Upgrading from `jot` 0.1.0 drops a brief waiting at that moment (the next `/clear` is a normal clear); `/jot load <id>` makes it the waiting one again.
 Recalls are in its `recall` folder, one `<id>.txt` per brief.
+Briefs, recalls and `jot`'s other records are readable by your user only, and so are the folders `jot` creates for them.
+Folders of records left open to others by an earlier `jot` are closed the next time it writes to them; the `jot` folder itself, or the one `JOT_DIR` names, keeps its mode when it already exists, as you may share it on purpose.
 Each brief also records the folder it was written in, which `jot ls` lists by.
 Set `JOT_DIR` to keep them somewhere else; it wins over both.
 
