@@ -25,7 +25,7 @@ CLI:
 | `jot install` / `jot uninstall` | Add or remove `jot meter` in `statusLine` |
 | `jot ls` | Briefs waiting for this folder |
 | `jot show <id>` | Print a brief |
-| `jot drop <id>` | Discard a brief |
+| `jot drop <id>` | Discard a brief and its recall |
 
 ## Repo layout
 
@@ -37,6 +37,7 @@ jot/
 │   ├── jot.rs                 # `Jot`, the driver: read every record, plan, apply, return the output
 │   ├── clock.rs
 │   ├── process.rs             # `ClaudeProcess`: the Claude pid and when it started (`/proc` on Linux, `proc_pidinfo` on macOS)
+│   ├── tail.rs                # the last whole lines of a transcript
 │   ├── meter.rs               # `jot meter`: read the status line input, and the transcript when needed
 │   ├── install.rs             # `jot install` / `jot uninstall`: read and write Claude Code's settings
 │   ├── cli.rs                 # the `jot ls` table and the `jot meter` line
@@ -49,7 +50,7 @@ jot/
 ├── crates/
 │   ├── jot_claude_hooks/      # Claude Code's hook payloads and replies, and status line input, as serde types; knows nothing of jot
 │   │   └── tests/fixtures/    # captured hook payloads, and status line input shaped as the docs show (JSON)
-│   ├── jot_claude_transcript/ # Claude Code's session transcripts (JSONL) as serde types; knows nothing of jot
+│   ├── jot_claude_transcript/ # Claude Code's session transcripts (JSONL) as serde types, and the conversation in one as text; knows nothing of jot
 │   │   └── tests/fixtures/    # a hand-written transcript in the current format
 │   ├── jot_proto/             # sans-io: every decision, from event or command to a plan of effects
 │   └── jot_store/             # the file adapter: records under the store root, by kind and id
@@ -110,7 +111,7 @@ jot install   # optional, for the meter
 
 - [x] `jot meter`: context size and bar in the status line
 - [x] `jot install`: add `jot meter` to `statusLine` (a plugin cannot set it, see below)
-- [ ] Recall: text copy of the transcript plus a read-only permission, so the next session can grep it
+- [ ] Recall: text copy of the transcript (done) plus a read-only permission (not yet), so the next session can grep it
 - [ ] Pick up a waiting brief on a fresh `claude` start in the same folder
 
 ### `jot meter`
@@ -129,6 +130,13 @@ With `NO_COLOR` set and not empty, the bar has no colour codes.
 From 80% the line also ends in ` nearly full`, so the warning does not rest on colour alone; words rather than `!`, which screen readers skip by default.
 When neither the input nor the transcript's tail gives a number, as in a fresh session or when a tool result larger than the tail follows the newest response, it prints `░░░░░░░░░░ --`.
 On an error `jot meter` prints nothing to stdout, the reason to stderr (`claude --debug` shows it) and exits 0, so the status line goes blank instead of showing a backtrace.
+
+### Recall
+
+The `Stop` that saves a brief also writes `recall/<id>.txt`: the conversation as text, made by `jot_claude_transcript::conversation_text` from the last 64 MiB of `transcript_path`, keeping the newest 2 MiB.
+What it holds, when it is written and when it goes are in `crates/jot_proto/src/record.rs` and `crates/jot_claude_transcript/src/conversation.rs`.
+The transcript is read when the plan is applied, not on every `Stop`; a failure there costs only the recall, and the user is told.
+The `/clear` that loads the brief adds the recall's path to the context, ahead of the brief, because Claude Code shows only the start of a context over 10,000 characters.
 
 ### `jot install`
 

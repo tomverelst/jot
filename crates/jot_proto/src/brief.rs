@@ -1,6 +1,6 @@
-//! Three of the records `jot` keeps (briefs, `/jot` turns in flight, waiting pointers), brief ids, the start time that tells a process from a later one with the same pid, the rule that expires all four kinds of record, and the summary and age a brief is shown with.
+//! Three of the records `jot` keeps (briefs, `/jot` turns in flight, waiting pointers), brief ids, the start time that tells a process from a later one with the same pid, the rule that expires every record with a time of its own, and the summary and age a brief is shown with.
 //!
-//! The fourth record, the version warning, is in [`crate::version`]; [`crate::record`] describes all four.
+//! The version warning is in [`crate::version`] and the recall in [`crate::recall`]; [`crate::record`] describes all five kinds.
 
 use std::fmt;
 use std::path::PathBuf;

@@ -63,6 +63,7 @@ A typical round:
 1. `/jot` (Claude checks the state of the work and writes the brief; jot reports `saved brief <id>`)
 2. `/clear` (the fresh session starts with the brief; jot reports `loaded brief <id>`)
 
+The fresh session is also told where a text copy of the previous conversation is, to search when the brief is not enough (see [Recall](#recall)).
 A brief is loaded once.
 To load it again, `/jot load <id>` and `/clear`.
 `/jot drop` and `/jot load` are handled by jot alone, without a model turn.
@@ -73,10 +74,23 @@ From a shell:
 |---|---|
 | `jot ls` | The briefs written in this folder, newest first; `*` marks one waiting for a `/clear` |
 | `jot show <id>` | Print a brief |
-| `jot drop <id>` | Delete a brief |
+| `jot drop <id>` | Delete a brief and its recall |
 | `jot meter` | The status line: how full the context window is |
 | `jot install` | Set `jot meter` as the status line; `--force` replaces someone else's |
 | `jot uninstall` | Remove the `jot meter` status line |
+
+## Recall
+
+With each brief, `jot` saves a recall: a plain text copy of the conversation the brief was written from.
+It holds your prompts, Claude's replies and one line per tool call: the tool's name with the file, search pattern or description it was given.
+It leaves out tool output, shell commands, the text of edits, thinking, images and subagents' work.
+A very long conversation keeps its newest 2 MiB of text, and the first line then says that older text is left out.
+When the copy cannot be made, the brief is saved all the same and `jot` says why.
+
+Your prompts and Claude's replies are copied as they are, so a secret in one of them is in the recall too, as it is in Claude Code's own transcript.
+The recall is readable by your user only, and goes when its brief does: on `/jot drop`, `jot drop <id>`, or when the brief expires.
+
+Claude Code may ask before it reads or searches the recall, as it is outside the session's folder.
 
 ## Status line
 
@@ -121,6 +135,7 @@ The warning is words rather than a sign such as `!`, because screen readers skip
 Briefs are kept in `jot` inside Claude Code's configuration folder (`~/.claude/jot`, or `$CLAUDE_CONFIG_DIR/jot` when you set `CLAUDE_CONFIG_DIR`) and removed by the first `/jot`, `/clear` or `jot ls` after they turn 48 hours old.
 A `/clear` only loads a brief written in the same running Claude Code: `jot` tells it apart by its pid and when it started, so a later Claude Code that gets the same pid loads nothing.
 Upgrading from `jot` 0.1.0 drops a brief waiting at that moment (the next `/clear` is a normal clear); `/jot load <id>` makes it the waiting one again.
+Recalls are in its `recall` folder, one `<id>.txt` per brief.
 Each brief also records the folder it was written in, which `jot ls` lists by.
 Set `JOT_DIR` to keep them somewhere else; it wins over both.
 

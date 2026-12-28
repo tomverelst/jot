@@ -84,7 +84,8 @@ pub fn show(id: &str, records: &Records, now: u64) -> Result<Brief> {
 }
 
 /// `jot drop <id>`: delete the brief, expired, corrupt or not, if the store
-/// holds it, and every live waiting pointer to it, as `/jot drop` does.
+/// holds it, its recall and every live waiting pointer to it, as `/jot drop`
+/// does.
 ///
 /// # Errors
 ///
@@ -187,8 +188,7 @@ mod tests {
                     ..waiting_on(NEWER_ID, NOW - EXPIRY.as_secs())
                 },
             ],
-            pending: Vec::new(),
-            warned: Vec::new(),
+            ..Records::default()
         };
         let (effects, listing) = list(Path::new(WORKTREE), &records, NOW + 20);
         assert_eq!(
@@ -266,7 +266,10 @@ mod tests {
         for held in [EXPIRED_ID, CORRUPT_ID] {
             assert_eq!(
                 discard(held, &records, NOW).unwrap(),
-                [Effect::Remove(Key::Brief(id(held)))]
+                [
+                    Effect::Remove(Key::Recall(id(held))),
+                    Effect::Remove(Key::Brief(id(held)))
+                ]
             );
         }
         let err = discard(OLDER_ID, &records, NOW).unwrap_err();
@@ -304,6 +307,7 @@ mod tests {
             [
                 remove_if_points_at(PID),
                 remove_if_points_at(OTHER_PID),
+                Effect::Remove(Key::Recall(id(OLDER_ID))),
                 Effect::Remove(Key::Brief(id(OLDER_ID))),
             ]
         );

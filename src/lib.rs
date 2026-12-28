@@ -25,6 +25,7 @@ mod install;
 mod jot;
 mod meter;
 mod process;
+mod tail;
 
 pub use crate::clock::Clock;
 pub use crate::install::{install, uninstall};

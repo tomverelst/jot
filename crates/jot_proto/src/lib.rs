@@ -21,6 +21,8 @@
 //! for `jot meter` from the status line's input and, when that says nothing,
 //! the transcript. [`install`] sets or removes `jot meter` as the status
 //! line in Claude Code's settings, from the text the caller read.
+//! [`recall`] makes the searchable copy of a brief's conversation from the
+//! transcript.
 
 mod brief;
 pub mod command;
@@ -29,6 +31,7 @@ mod hook;
 pub mod install;
 mod level;
 pub mod meter;
+pub mod recall;
 mod record;
 mod request;
 mod version;
@@ -36,5 +39,5 @@ mod version;
 pub use crate::brief::{Age, Brief, BriefId, InvalidId, StartTime, Turn, Waiting};
 pub use crate::hook::{Inputs, Intent, Plan};
 pub use crate::level::{Level, NotALevel};
-pub use crate::record::{Effect, Key, Kind, Record, Records, Stored};
+pub use crate::record::{Effect, Key, Kind, Recall, Record, Records, Stored};
 pub use crate::version::VersionWarning;

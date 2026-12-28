@@ -9,11 +9,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use jot_claude_hooks::{Event, Output};
 use jot_proto::command::{self, Listing};
-use jot_proto::{Brief, Effect, Inputs, Intent, Key, Records, Turn, VersionWarning, Waiting};
+use jot_proto::{
+    Brief, BriefId, Effect, Inputs, Intent, Key, Records, Turn, VersionWarning, Waiting, recall,
+};
 use jot_store::Store;
 
 use crate::clock::Clock;
 use crate::process::ClaudeProcess;
+use crate::tail::read_tail;
 
 /// This binary's version, which the plugin's should equal.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -71,8 +74,8 @@ impl Jot {
         self.records()
             .and_then(|records| {
                 let plan = intent.plan(&records, inputs);
-                self.apply(&plan.effects)?;
-                Ok(plan.output)
+                let notice = self.apply(&plan.effects)?;
+                Ok(plan.output_with(notice))
             })
             .or_else(|err| intent.failure(err))
     }
@@ -98,34 +101,49 @@ impl Jot {
         command::show(id, &self.records()?, self.clock.now().as_secs())
     }
 
-    /// `jot drop <id>`: delete the brief and every live waiting pointer to it.
+    /// `jot drop <id>`: delete the brief, its recall and every live waiting
+    /// pointer to it.
     ///
     /// # Errors
     ///
     /// When there is no such brief or the id is malformed.
     pub fn discard(&self, id: &str) -> Result<()> {
         let now = self.clock.now().as_secs();
-        self.apply(&command::discard(id, &self.records()?, now)?)
+        self.apply(&command::discard(id, &self.records()?, now)?)?;
+        Ok(())
     }
 
     /// Every record in the store.
     fn records(&self) -> Result<Records> {
+        // Before the briefs: see `Records::recalls`.
+        let recalls = self.store.list_recalls()?;
         Ok(Records {
             briefs: self.store.list()?,
             waiting: self.store.list()?,
             pending: self.store.list()?,
             warned: self.store.list()?,
+            recalls,
         })
     }
 
-    /// Apply effects, in order.
-    fn apply(&self, effects: &[Effect]) -> Result<()> {
+    /// Apply effects, in order. Returns what to tell the user when only a
+    /// recall could not be written, which stops no other effect.
+    fn apply(&self, effects: &[Effect]) -> Result<Option<String>> {
+        let mut notice = None;
         for effect in effects {
             match effect {
                 Effect::BeginTurn { pid, turn } => self.store.write(pid, turn)?,
                 Effect::SaveBrief(brief) => self.store.write(&brief.id, brief)?,
                 Effect::SetWaiting { pid, waiting } => self.store.write(pid, waiting)?,
                 Effect::WarnVersion { pid, warning } => self.store.write(pid, warning)?,
+                Effect::SaveRecall { id, transcript } => {
+                    if let Err(err) = self.save_recall(id, transcript) {
+                        notice = Some(recall::not_saved(&err));
+                    }
+                }
+                Effect::Remove(Key::Recall(id)) => {
+                    self.store.remove_recall(id)?;
+                }
                 Effect::Remove(Key::Brief(id)) => {
                     self.store.remove::<Brief>(id)?;
                 }
@@ -144,7 +162,17 @@ impl Jot {
                 }
             }
         }
-        Ok(())
+        Ok(notice)
+    }
+
+    /// Write the recall of brief `id` from the end of the transcript.
+    fn save_recall(&self, id: &BriefId, transcript: &Path) -> Result<()> {
+        let tail = read_tail(transcript, recall::TRANSCRIPT_BYTES)
+            .with_context(|| format!("reading {}", transcript.display()))?
+            .with_context(|| format!("there is no {}", transcript.display()))?;
+        let text = recall::text(&tail.text, tail.is_cut)
+            .with_context(|| format!("found no conversation in {}", transcript.display()))?;
+        self.store.write_recall(id, &text)
     }
 }
 

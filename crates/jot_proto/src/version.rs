@@ -104,10 +104,7 @@ pub(crate) fn warn_once(
         warning,
     });
     let mut output = plan.output.take().unwrap_or_default();
-    output.system_message = Some(match output.system_message.take() {
-        Some(shown) => format!("{shown}\n{message}"),
-        None => message,
-    });
+    output.add_message(&message);
     plan.output = Some(output);
     plan
 }
@@ -176,6 +173,7 @@ mod tests {
             session_id: SESSION.to_owned(),
             prompt_id: Some(PROMPT_ID.to_owned()),
             last_assistant_message: Some("done".to_owned()),
+            transcript_path: None,
         }))
     }
 
