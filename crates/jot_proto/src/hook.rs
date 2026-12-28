@@ -208,9 +208,19 @@ impl Intent {
         };
         let plan = self.plan_after_prune(records, inputs);
         effects.extend(plan.effects);
+        // Not at every `Stop`: one that saves a brief says why it has no recall.
+        let notice = records
+            .recalls_unread
+            .as_deref()
+            .filter(|_| self.prunes())
+            .map(recall::not_listed);
         let plan = Plan {
             effects,
-            output: plan.output,
+            output: Plan {
+                effects: Vec::new(),
+                output: plan.output,
+            }
+            .output_with(notice),
         };
         warn_once(plan, records, self.session_id(), inputs)
     }

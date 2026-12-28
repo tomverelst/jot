@@ -91,10 +91,12 @@ With each brief, `jot` saves a recall: a plain text copy of the conversation the
 It holds your prompts, Claude's replies and one line per tool call: the tool's name with the file, search pattern or description it was given.
 It leaves out tool output, shell commands, the text of edits, thinking, images and subagents' work.
 A very long conversation keeps its newest 2 MiB of text, and the first line then says that older text is left out.
+Only prompts that Claude Code marks as typed by you are copied, so messages from other agents, hooks and scripts stay out; a transcript from an older Claude Code, without those marks, gives a recall without your prompts.
 When the copy cannot be made, the brief is saved all the same and `jot` says why.
 
 Your prompts and Claude's replies are copied as they are, so a secret in one of them is in the recall too, as it is in Claude Code's own transcript.
 The recall is readable by your user only, and goes when its brief does: on `/jot drop`, `jot drop <id>`, or when the brief expires.
+`jot` does not follow a `recall` folder that is a symlink: it then says so and saves briefs without recalls.
 
 The recall is outside the session's folder, so Claude Code asks before it reads it, unless a permission rule allows that.
 `jot install` adds that rule to `permissions.allow` in Claude Code's user settings: `Read(//<path to the store>/recall/**)`.

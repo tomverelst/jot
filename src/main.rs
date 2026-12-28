@@ -140,12 +140,15 @@ fn main() -> Result<()> {
         }
         Command::Ls => {
             let cwd = std::env::current_dir().context("reading the current folder")?;
-            cli::write_listing(&mut out, &build()?.list(&cwd)?)?;
+            let listing = build()?.list(&cwd)?;
+            cli::write_listing(&mut out, &listing)?;
+            warn(listing.notice.as_deref());
         }
         Command::Show { id } => writeln!(out, "{}", build()?.show(&id)?.text)?,
         Command::Drop { id } => {
-            build()?.discard(&id)?;
+            let notice = build()?.discard(&id)?;
             writeln!(out, "Dropped brief {id}.")?;
+            warn(notice.as_deref());
         }
         Command::Meter => {
             let colours = meter_colours(std::env::var_os(NO_COLOR_ENV).as_deref());
@@ -170,6 +173,14 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Tell the user on stderr what went wrong beside the command, which did what
+/// it was asked.
+fn warn(notice: Option<&str>) {
+    if let Some(notice) = notice {
+        writeln!(io::stderr(), "{notice}").ok();
+    }
 }
 
 /// Print what was done. What was refused is the error: the command did not do

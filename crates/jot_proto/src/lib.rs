@@ -40,5 +40,5 @@ mod version;
 pub use crate::brief::{Age, Brief, BriefId, InvalidId, StartTime, Turn, Waiting};
 pub use crate::hook::{Inputs, Intent, Plan};
 pub use crate::level::{Level, NotALevel};
-pub use crate::record::{Effect, Key, Kind, Recall, Record, Records, Stored};
+pub use crate::record::{Effect, Key, Kind, Recall, Record, Records, Stored, UnfinishedRecall};
 pub use crate::version::VersionWarning;

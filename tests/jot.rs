@@ -1,8 +1,10 @@
 //! The core loop through the driver: captured hook payloads fed to [`Jot`]
 //! over a store in a temporary folder, at a fixed time.
 
-use std::fs;
+use std::fs::{self, File};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use jot::{ClaudeProcess, Clock, Jot, run_hook};
 use jot_claude_hooks::{Decision, Event, Output};
@@ -497,4 +499,99 @@ fn both_drops_and_a_prune_remove_the_recall() {
     let later = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW + two_days));
     later.list(Path::new(FIXTURE_CWD)).unwrap();
     assert!(!recall.exists(), "jot ls prunes it with its brief");
+}
+
+/// Something in the way of the `recall` folder of the store at `store`.
+fn block_recalls(store: &Path, with: &str) {
+    let recall = store.join("recall");
+    match with {
+        "a file" => fs::write(&recall, "").unwrap(),
+        "a symlink" => {
+            let elsewhere = store.join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            symlink(&elsewhere, &recall).unwrap();
+        }
+        // A folder in the place of a recall, whose brief does not exist.
+        "a recall that cannot be deleted" => {
+            fs::create_dir_all(recall.join("gone12.txt")).unwrap();
+        }
+        other => panic!("{other}"),
+    }
+}
+
+const BLOCKS: &[&str] = &["a file", "a symlink", "a recall that cannot be deleted"];
+
+#[test]
+fn no_problem_with_the_recalls_stops_a_brief() {
+    for block in BLOCKS {
+        let dir = tempfile::tempdir().unwrap();
+        block_recalls(dir.path(), block);
+        let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+
+        let id = jot_and_stop(&jot, CLAUDE);
+        assert_eq!(jot.show(&id).unwrap().text, FIXTURE_BRIEF_TEXT, "{block}");
+        let loaded = jot
+            .hook(CLAUDE, event(SESSION_START_CLEAR))
+            .unwrap()
+            .unwrap();
+        assert!(context(&loaded).ends_with(FIXTURE_BRIEF_TEXT), "{block}");
+        let message = loaded.system_message.unwrap();
+        assert!(message.contains("recall"), "{block}: {message}");
+
+        let listing = jot.list(Path::new(FIXTURE_CWD)).unwrap();
+        assert_eq!(listing.briefs.len(), 1, "{block}");
+        assert!(listing.notice.unwrap().contains("recall"), "{block}");
+
+        jot.discard(&id).unwrap();
+        assert!(jot.show(&id).is_err(), "{block}: jot drop");
+
+        let id = jot_and_stop(&jot, CLAUDE);
+        jot.hook(CLAUDE, event(EXPANSION_DROP)).unwrap();
+        assert!(jot.show(&id).is_err(), "{block}: /jot drop");
+    }
+}
+
+#[test]
+fn a_problem_with_the_recalls_is_not_repeated_after_every_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    block_recalls(dir.path(), "a file");
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    assert_eq!(jot.hook(CLAUDE, event(STOP)).unwrap(), None);
+}
+
+#[test]
+fn a_symlinked_recall_folder_is_neither_written_through_nor_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    block_recalls(dir.path(), "a symlink");
+    let theirs = dir.path().join("elsewhere").join("notes.txt");
+    fs::write(&theirs, "").unwrap();
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    let _id = jot_and_stop(&jot, CLAUDE);
+    let kept: Vec<_> = fs::read_dir(dir.path().join("elsewhere"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(kept, [theirs]);
+}
+
+#[test]
+fn a_prune_removes_what_a_killed_write_left_but_not_a_write_under_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let recall = dir.path().join("recall");
+    fs::create_dir(&recall).unwrap();
+    let file = |name: &str, written: u64| {
+        let path = recall.join(name);
+        let written = SystemTime::UNIX_EPOCH + Duration::from_secs(written);
+        File::create(&path).unwrap().set_modified(written).unwrap();
+        path
+    };
+    let hour = 60 * MINUTE;
+    let left = file("abc123.tmp-77", NOW - hour);
+    let under_way = file("abc123.tmp-78", NOW - 10);
+    let not_ours = file("abc123.tmp-notes", NOW - hour);
+    let jot = Jot::new(Store::new(dir.path()), Clock::Fixed(NOW));
+    jot.hook(CLAUDE, event(SESSION_START_CLEAR)).unwrap();
+    assert!(!left.exists());
+    assert!(under_way.exists());
+    assert!(not_ours.exists());
 }

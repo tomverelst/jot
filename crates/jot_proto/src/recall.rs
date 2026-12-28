@@ -4,9 +4,10 @@
 //!
 //! The caller reads the end of the transcript, at most [`TRANSCRIPT_BYTES`],
 //! when it applies [`Effect::SaveRecall`](crate::Effect::SaveRecall), and
-//! writes what [`text`] makes of it. A recall that could not be written costs
-//! the user the recall only: the brief is saved by then, and [`not_saved`]
-//! says what happened. Where a recall lives and when it goes is described in
+//! writes what [`text`] makes of it. A recall is an extra: one that cannot be
+//! written, listed or deleted never stops a brief from being saved, loaded,
+//! listed or dropped, and [`not_saved`], [`not_removed`] and
+//! [`Records::recalls_unread`](crate::Records::recalls_unread) tell the user. Where a recall lives and when it goes is described in
 //! `record.rs`.
 
 use std::fmt;
@@ -38,6 +39,19 @@ pub fn not_saved(why: &dyn fmt::Display) -> String {
     )
 }
 
+/// Tells the user that the recalls could not be listed, and why. The briefs
+/// are not affected.
+pub(crate) fn not_listed(why: &str) -> String {
+    format!("jot: the recalls could not be read, so no brief comes with one: {why}")
+}
+
+/// Tells the user that a recall is still there, and why. What it was removed
+/// with is gone all the same.
+#[must_use]
+pub fn not_removed(why: &dyn fmt::Display) -> String {
+    format!("jot: a recall could not be deleted: {why:#}")
+}
+
 /// Tells the fresh session where the recall is and how to use it.
 pub(crate) fn pointer(path: &Path) -> String {
     format!(
@@ -54,7 +68,8 @@ pub(crate) fn pointer(path: &Path) -> String {
 mod tests {
     use super::*;
 
-    const PROMPT: &str = r#"{"type":"user","message":{"content":"Fix the parser"}}"#;
+    const PROMPT: &str =
+        r#"{"type":"user","origin":{"kind":"human"},"message":{"content":"Fix the parser"}}"#;
 
     #[test]
     fn a_transcript_without_a_conversation_makes_no_recall() {
@@ -67,7 +82,7 @@ mod tests {
 
     #[test]
     fn a_recall_holds_the_newest_text_up_to_the_limit() {
-        let lines = TEXT_BYTES / PROMPT.len() * 2;
+        let lines = TEXT_BYTES / "Fix the parser".len();
         let recall = text(&format!("{PROMPT}\n").repeat(lines), false).unwrap();
         let (notice, conversation) = recall.split_once("\n\n").unwrap();
         assert!(notice.contains("left out"), "{notice}");

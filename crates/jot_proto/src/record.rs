@@ -57,10 +57,15 @@
 //!
 //! - Written by the `Stop` that saves brief `<id>`, after the brief and the pointer ([`Effect::SaveRecall`]), from the end of the session's transcript.
 //!   When that fails, or the `Stop` names no transcript, the brief and the pointer stand and the user is told why there is no recall.
-//!   The folder is readable by its owner only, and so is each file from the moment it exists.
+//!   The folder is readable by its owner only, also when it was there with a wider mode, and so is each file from the moment it exists.
+//!   It is written as `recall/<id>.tmp-<pid>` first; a process killed while writing leaves that file ([`UnfinishedRecall`]).
 //! - Read by Claude in the session after `/clear`, never by `jot`: a plan only knows whether a recall is there and its path, and the `/clear` that loads the brief passes that path on.
 //! - Deleted with its brief: by both drops, and by a prune when its brief is missing, expired or corrupt.
 //!   It has no `created` time of its own.
+//!   A prune also removes an unfinished one last written an hour ago or more: a write takes seconds, so a younger one may be under way.
+//! - An extra: when the recalls cannot be listed ([`Records::recalls_unread`]) or one cannot be deleted, briefs are saved, loaded, listed and dropped all the same, and the user is told.
+//!   A `recall` that is a symlink or not a folder counts as one that cannot be listed; it is never followed.
+//!   A `Stop` says nothing about the listing, as it fires after every turn; when it saves a brief, it says why that has no recall.
 //!
 //! # Why five records
 //!
@@ -100,7 +105,7 @@
 //!
 //! Every record but the recall expires 48 hours after its `created` time ([`EXPIRY`](crate::brief::EXPIRY)); a recall goes with its brief.
 //! The plans read an expired record as absent, with three exceptions: `jot drop <id>` deletes a brief the store holds even when it is expired or corrupt, `Stop` removes an expired pending turn (without saving it) since no prune runs on `Stop`, and a new brief's id skips the ids of every stored brief, expired or corrupt ones too.
-//! A prune ([`Records::prune`]) removes every expired or corrupt record of the other four kinds, and every recall whose brief is not live.
+//! A prune ([`Records::prune`]) removes every expired or corrupt record of the other four kinds, every recall whose brief is not live, and every recall a killed process left unfinished.
 //! Each record expires on its own clock: a brief a process waits on goes when the brief expires, whatever the pointer's age.
 //! A prune runs first on every `/jot` command, on every `/clear`, and on `jot ls`; in a hook its removals are the plan's first effects.
 //! It never runs on `Stop`, which fires after every turn, nor on `jot show` or `jot drop`.
@@ -114,6 +119,10 @@ use serde::de::DeserializeOwned;
 
 use crate::brief::{Brief, BriefId, StartTime, Turn, Waiting, is_expired};
 use crate::version::VersionWarning;
+
+/// How long after its last write an unfinished recall is taken for a leftover,
+/// in seconds. Writing one takes seconds.
+const UNFINISHED_IS_LEFT_AFTER: u64 = 60 * 60;
 
 /// The kinds of record a store keeps apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,6 +222,13 @@ pub enum Key {
     VersionWarning(u32),
     /// The recall of the brief with this id.
     Recall(BriefId),
+    /// What process `pid` wrote of the recall of brief `id`.
+    UnfinishedRecall {
+        /// The brief.
+        id: BriefId,
+        /// The `jot` process that was writing.
+        pid: u32,
+    },
 }
 
 /// A change to a store, applied in plan order.
@@ -253,7 +269,9 @@ pub enum Effect {
         /// The transcript of the session that wrote the brief.
         transcript: PathBuf,
     },
-    /// Delete a record; a missing one is no error.
+    /// Delete a record; a missing one is no error. When a recall, finished
+    /// or not, cannot be deleted, the effects after it still apply and the
+    /// user is told ([`crate::recall::not_removed`]).
     Remove(Key),
     /// Delete the waiting pointer of Claude Code process `pid` only if, when
     /// applied, it still points at `brief`: re-read just before removal, so
@@ -287,6 +305,18 @@ pub struct Recall {
     pub path: PathBuf,
 }
 
+/// A recall some process has begun to write and not finished: it is at it
+/// now, or was killed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedRecall {
+    /// The brief it belongs to.
+    pub id: BriefId,
+    /// The `jot` process that writes or wrote it.
+    pub pid: u32,
+    /// When it was last written to, in seconds since the Unix epoch.
+    pub written: u64,
+}
+
 /// Every record in a store. Everything expires within two days, so the
 /// caller reads them all and the plans pick what they need.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -303,12 +333,17 @@ pub struct Records {
     /// its brief, so one listed first has its brief in a later listing, and
     /// a prune does not take it for one whose brief is gone.
     pub recalls: Vec<Recall>,
+    /// The recalls being written, or left by a killed process.
+    pub unfinished_recalls: Vec<UnfinishedRecall>,
+    /// Why the recalls could not be listed, in which case both lists of them
+    /// are empty. Everything but the recalls works without them.
+    pub recalls_unread: Option<String>,
 }
 
 impl Records {
     /// Removes every expired brief, waiting pointer, pending turn and version
-    /// warning, any record that is corrupt, and every recall whose brief is
-    /// not live. A brief another process is waiting on stays until it expires
+    /// warning, any record that is corrupt, every recall whose brief is
+    /// not live, and every unfinished recall nobody is writing any more. A brief another process is waiting on stays until it expires
     /// itself.
     pub(crate) fn prune(&self, now: u64) -> Vec<Effect> {
         let mut effects = expired(&self.briefs, now);
@@ -320,6 +355,17 @@ impl Records {
                 .iter()
                 .filter(|recall| self.live_brief(&recall.id, now).is_none())
                 .map(|recall| Effect::Remove(Key::Recall(recall.id.clone()))),
+        );
+        effects.extend(
+            self.unfinished_recalls
+                .iter()
+                .filter(|recall| now.saturating_sub(recall.written) >= UNFINISHED_IS_LEFT_AFTER)
+                .map(|recall| {
+                    Effect::Remove(Key::UnfinishedRecall {
+                        id: recall.id.clone(),
+                        pid: recall.pid,
+                    })
+                }),
         );
         effects
     }
@@ -396,6 +442,7 @@ impl Records {
         // Whether or not these records list one: it may have been written since.
         effects.push(Effect::Remove(Key::Recall(id.clone())));
         // The brief goes last: if applying fails partway, the brief survives and the drop can be run again.
+        // A recall that cannot be deleted is no such failure; a prune tries it again.
         effects.push(Effect::Remove(Key::Brief(id.clone())));
         effects
     }
@@ -539,6 +586,7 @@ mod tests {
             ],
             warned: vec![warned(PID, NOW), warned(OTHER_PID, fresh)],
             recalls: [OLD_ID, FRESH_ID, CORRUPT_ID, GONE_ID].map(recall).to_vec(),
+            ..Records::default()
         };
         assert_eq!(
             records.prune(NOW + 48 * HOUR),

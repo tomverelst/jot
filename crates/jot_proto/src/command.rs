@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 
 use crate::brief::{Brief, BriefId, is_expired};
+use crate::recall;
 use crate::record::{Effect, Records};
 
 /// What `jot ls` returns: the briefs written in one folder, newest first.
@@ -18,6 +19,8 @@ pub struct Listing {
     pub listed_at: u64,
     /// The folder's unexpired briefs, newest first.
     pub briefs: Vec<ListedBrief>,
+    /// What went wrong with the recalls, which leaves the listing whole.
+    pub notice: Option<String>,
 }
 
 /// One brief in a [`Listing`].
@@ -64,6 +67,7 @@ pub fn list(worktree: &Path, records: &Records, now: u64) -> (Vec<Effect>, Listi
         worktree: worktree.to_owned(),
         listed_at: now,
         briefs,
+        notice: records.recalls_unread.as_deref().map(recall::not_listed),
     };
     (records.prune(now), listing)
 }
@@ -215,6 +219,7 @@ mod tests {
                         waiting: true,
                     },
                 ],
+                notice: None,
             },
             "a corrupt brief hides nothing; an expired pointer marks nothing"
         );

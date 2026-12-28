@@ -11,6 +11,12 @@
 //! === conversation compacted 2026-12-01T10:01:00.000Z ===
 //! ```
 //!
+//! A prompt is kept only when the transcript marks it as typed by the user:
+//! `origin.kind` is `human`, or there is no `origin` and the text is a slash
+//! command in the tags Claude Code wraps one in, which is how it writes the
+//! commands it runs itself, such as `/clear`. Any other `user` line is left
+//! out, whatever it holds.
+//!
 //! It holds what the user typed and what the assistant wrote in the main
 //! conversation, and one line per tool call. Left out are tool results,
 //! subagents' lines and reports, messages from other sessions, thinking,
@@ -32,19 +38,10 @@ pub const MAX_LINE_CHARS: usize = 2_000;
 const OLDER_LEFT_OUT: &str =
     "[The oldest part of this conversation is left out; only the newest part follows.]";
 
-/// How the text of a `user` line starts when the user did not type it, or
-/// when it is a shell command run with `!` or its output.
-const NOT_PROMPTS: &[&str] = &[
-    "<local-command-stdout>",
-    "<local-command-stderr>",
-    "<local-command-caveat>",
-    "<bash-input>",
-    "<bash-stdout>",
-    "<bash-stderr>",
-    "<task-notification>",
-];
-
-/// `origin.kind` of a message the user typed.
+/// `origin.kind` of a message the user typed. Transcripts of Claude Code
+/// 2.1.322 and later were seen to mark each one with it. A prompt without an
+/// `origin`, as in an older transcript, is left out: nothing tells it from a
+/// line the user did not type, such as another agent's message.
 const HUMAN: &str = "human";
 
 /// The model name on a message Claude Code made up itself, such as an API
@@ -174,6 +171,8 @@ struct Line {
     is_meta: Option<bool>,
     is_compact_summary: Option<bool>,
     origin: Option<Value>,
+    /// What a tool returned, on the line that holds its result.
+    tool_use_result: Option<Value>,
     subtype: Option<SystemSubtype>,
     message: Option<Message>,
     attachment: Option<Attachment>,
@@ -236,12 +235,24 @@ enum Block {
 impl Line {
     /// What the user typed, on a `user` line.
     fn prompt(&self) -> Option<String> {
-        let written_by_claude_code =
-            self.is_meta == Some(true) || self.is_compact_summary == Some(true);
-        if written_by_claude_code || !is_from_user(self.origin.as_ref()) {
+        let is_other = self.is_meta == Some(true)
+            || self.is_compact_summary == Some(true)
+            || self.tool_use_result.is_some();
+        if is_other {
             return None;
         }
-        self.message.as_ref()?.content.as_ref()?.prompt()
+        let content = self.message.as_ref()?.content.as_ref()?;
+        let is_command = || {
+            let Content::Text(text) = content else {
+                return false;
+            };
+            self.origin.is_none() && typed_command(text).is_some()
+        };
+        if is_from_user(self.origin.as_ref()) || is_command() {
+            content.prompt()
+        } else {
+            None
+        }
     }
 
     /// What the user typed while the assistant was working, on an
@@ -260,13 +271,11 @@ impl Line {
     }
 }
 
-/// Whether a message with this `origin` is the user's: older transcripts
-/// have none, and a subagent's report or another session's message names
-/// another kind.
+/// Whether `origin` marks a message as typed by the user.
 fn is_from_user(origin: Option<&Value>) -> bool {
     origin
         .and_then(|origin| origin.get("kind"))
-        .is_none_or(|kind| kind == HUMAN)
+        .is_some_and(|kind| kind == HUMAN)
 }
 
 impl Content {
@@ -313,13 +322,8 @@ impl Message {
     }
 }
 
-/// Add a prompt to `body`, unless it is one of [`NOT_PROMPTS`]. A slash
-/// command is added as it was typed.
+/// Add a prompt to `body`; a slash command as it was typed.
 fn push_prompt(body: &mut String, text: &str) {
-    let text = text.trim();
-    if NOT_PROMPTS.iter().any(|start| text.starts_with(start)) {
-        return;
-    }
     match typed_command(text) {
         Some(command) => push_lines(body, &command),
         None => push_lines(body, text),
@@ -328,6 +332,7 @@ fn push_prompt(body: &mut String, text: &str) {
 
 /// The slash command in the tags Claude Code wraps it in, as typed.
 fn typed_command(text: &str) -> Option<String> {
+    let text = text.trim_start();
     if !text.starts_with("<command-name>") && !text.starts_with("<command-message>") {
         return None;
     }
@@ -407,7 +412,14 @@ mod tests {
     }
 
     fn user(content: impl Into<Value>) -> Value {
-        json!({"type": "user", "timestamp": TIME, "message": {"role": "user", "content": content.into()}})
+        json!({"type": "user", "timestamp": TIME, "origin": {"kind": "human"}, "message": {"role": "user", "content": content.into()}})
+    }
+
+    /// A `user` line without an `origin`.
+    fn unmarked(content: impl Into<Value>) -> Value {
+        let mut line = user(content);
+        line.as_object_mut().unwrap().remove("origin");
+        line
     }
 
     fn assistant(id: &str, content: impl Into<Value>) -> Value {
@@ -504,12 +516,12 @@ mod tests {
             with(user(SECRET), "isCompactSummary", true),
             with(user(SECRET), "origin", json!({"kind": "task-notification"})),
             with(user(SECRET), "origin", json!({"kind": "peer"})),
-            user(report),
-            user(format!(
+            unmarked(report),
+            unmarked(format!(
                 "<local-command-stdout>{SECRET}</local-command-stdout>"
             )),
-            user(format!("<bash-input>{SECRET}</bash-input>")),
-            user(format!("<bash-stdout>{SECRET}</bash-stdout>")),
+            unmarked(format!("<bash-input>{SECRET}</bash-input>")),
+            unmarked(format!("<bash-stdout>{SECRET}</bash-stdout>")),
             user(
                 json!([{"type": "tool_result", "content": SECRET}, {"type": "image", "source": {}}]),
             ),
@@ -522,6 +534,44 @@ mod tests {
         ];
         for line in left_out {
             assert_eq!(text_of(std::slice::from_ref(&line)), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_line_without_the_mark_of_a_typed_prompt_is_left_out() {
+        let texts = [
+            SECRET.to_owned(),
+            format!("<teammate-message teammate_id=\"lead\">{SECRET}</teammate-message>"),
+            format!("<system-reminder>{SECRET}</system-reminder>"),
+            format!("Notice: <task-notification>{SECRET}</task-notification>"),
+        ];
+        for text in texts {
+            assert_eq!(text_of(&[unmarked(text.clone())]), None, "{text}");
+            let blocks = json!([{"type": "text", "text": text}]);
+            assert_eq!(text_of(&[unmarked(blocks)]), None, "{text}");
+        }
+        assert_eq!(
+            text_of(&[with(
+                user(SECRET),
+                "toolUseResult",
+                json!({"stdout": SECRET})
+            )]),
+            None,
+            "a tool result, whatever its origin"
+        );
+    }
+
+    #[test]
+    fn a_prompt_that_mentions_a_tag_is_kept() {
+        for prompt in [
+            "Why does <system-reminder> show up here?",
+            "<teammate-message> is what I mean",
+            "<task-notification>pasted</task-notification>",
+        ] {
+            assert_eq!(
+                text_of(&[user(prompt)]).unwrap(),
+                format!("=== user {TIME} ===\n{prompt}\n")
+            );
         }
     }
 
@@ -547,10 +597,12 @@ mod tests {
                 "/clear",
             ),
         ] {
-            assert_eq!(
-                text_of(&[user(wrapped)]).unwrap(),
-                format!("=== user {TIME} ===\n{typed}\n")
-            );
+            for line in [user(wrapped), unmarked(wrapped)] {
+                assert_eq!(
+                    text_of(&[line]).unwrap(),
+                    format!("=== user {TIME} ===\n{typed}\n")
+                );
+            }
         }
     }
 

@@ -136,6 +136,7 @@ On an error `jot meter` prints nothing to stdout, the reason to stderr (`claude 
 The `Stop` that saves a brief also writes `recall/<id>.txt`: the conversation as text, made by `jot_claude_transcript::conversation_text` from the last 64 MiB of `transcript_path`, keeping the newest 2 MiB.
 What it holds, when it is written and when it goes are in `crates/jot_proto/src/record.rs` and `crates/jot_claude_transcript/src/conversation.rs`.
 The transcript is read when the plan is applied, not on every `Stop`; a failure there costs only the recall, and the user is told.
+The same goes for recalls that cannot be listed or deleted: no problem with a recall stops a brief from being saved, loaded, listed or dropped.
 The `/clear` that loads the brief adds the recall's path to the context, ahead of the brief, because Claude Code shows only the start of a context over 10,000 characters.
 
 The permission is a rule, `Read(//<resolved store>/recall/**)`, that `jot install` adds to `permissions.allow` in the user settings.
